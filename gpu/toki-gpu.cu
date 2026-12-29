@@ -1,0 +1,324 @@
+// toki-gpu: does the attacker mate? One search per warp, 32 lanes share the work on the
+// children of a node. The program needs no other solver and no other process: JSON lines
+// in, JSON lines out, with the fields of toki-batch (id, sfen -> id, verdict, state, nodes).
+//
+//   toki-gpu [nodes=N] [rounds=300,90000] [buckets=65536] [wps=12] [group=N] [quick=1] [slice=MS] [in=FILE] [out=FILE]
+//
+// nodes: budget of a question. wps: searches per SM. buckets: size of each table, 64 bytes a
+// bucket. New lines are taken up while others are still being searched, and an answer is
+// written when it is there, so the order of the answers is not that of the questions.
+// Lines next to each other with the same "group" are questions about one figure: they share a
+// table, every question gets the budgets of rounds and then nodes in turn, and the first mate
+// ends the group (questions not decided by then are "skipped"), as in Session::find_yozume.
+// group=N: a group that has used N nodes without a mate is given up; what is left of it is
+// "skipped" too. One group is one search after another, so a long one holds up the end.
+// quick=1: only the first of Toki's passes, at most 16,384 nodes a question, about a fifth
+// faster. Questions it leaves open that Toki would have settled in the next pass: 1 in 5,000.
+// After an empty line the program answers everything before it, then writes an empty line.
+// Searches keep their state between launches, so that no launch lasts long (the card also
+// drives the display). Lines "number TAB sfen" give "number TAB code TAB nodes TAB depth";
+// those with the same number are a group.
+#include "search.h"
+#include <cstdio>
+#include <cstdlib>
+#include <string>
+#include <vector>
+#include <chrono>
+#include <deque>
+#include <thread>
+#include <mutex>
+#include <condition_variable>
+#include <map>
+#include <algorithm>
+
+struct Fig { Bd b; int turn; int pad; };
+struct Res { int result; u32 nodes; int depth; };
+struct Group { u32 first, count, round, pad; };
+struct Work {
+    const Tables* T; const Fig* figs; Res* res; const Group* groups; u8* over;
+    u32* next; u32* done;
+    Hot* hot; Slow* slow; Bucket* tt; u32* live;
+    u32 count, ring, buckets, limit; long long cycles; int rounds; u32 budget[8];
+};
+HD bool undecided(int r) { return r == 0 || (r >= RNodes && r < 9 && r != RContra); }
+
+// Lane 0: the next question for this search. False if there is none now.
+__device__ bool nextItem(const Work& w, Hot& h) {
+    for (;;) {
+        if (h.group >= 0) {
+            const Group& g = w.groups[h.group];
+            bool over = (h.item >= 0 && w.res[g.first + h.item].result == RMate) || h.spent >= w.limit;
+            while (!over) {
+                if (++h.item >= (int)g.count) {
+                    h.item = -1;
+                    if (++h.round >= w.rounds) over = true;
+                    continue;
+                }
+                if (undecided(w.res[g.first + h.item].result)) return true;
+            }
+            w.over[h.group] = 1;
+            atomicAdd(w.done, 1);
+            h.group = -1;
+        }
+        const u32 q = atomicAdd(w.next, 1);  // the host puts it back to count if too high
+        if (q >= w.count) return false;
+        h.group = (int)(q % w.ring);
+        h.item = -1;
+        h.spent = 0;
+        h.round = (int)w.groups[h.group].round;
+        h.query = -2;  // a new table
+    }
+}
+
+template<class P, bool Heavy> __device__ __forceinline__ void runSlot(const Work& w, Hot& h, int slot, P par) {
+    Search<P, Heavy> s(*w.T, h, w.slow[slot], w.tt + (size_t)slot * w.buckets, w.live + (size_t)slot * (w.buckets / 32), w.buckets - 1, par);
+    const long long t0 = clock64();
+    const u32* src = (const u32*)&w.hot[slot]; u32* dst = (u32*)&h;
+    for (u32 i = par.lane(); i < sizeof(Hot) / 4; i += P::W) dst[i] = src[i];
+    par.sync();
+    for (;;) {
+        if (h.mode == MDone) {
+            const int p = h.query >= 0 ? s.nextPass() : -1;
+            par.sync();
+            if (p >= 0) {
+                if (par.lane() == 0) h.b = w.figs[w.groups[h.group].first + h.item].b;
+                par.sync();
+                s.startPass(p);
+                continue;
+            }
+            if (par.lane() == 0) {
+                if (h.query >= 0) {
+                    Res& r = w.res[w.groups[h.group].first + h.item];
+                    r.result = h.result; r.nodes += h.nodes; h.spent += h.nodes;
+                    if (h.maxPly > r.depth) r.depth = h.maxPly;
+                }
+                const bool more = nextItem(w, h);
+                if (more) { const Fig& f = w.figs[w.groups[h.group].first + h.item]; h.b = f.b; h.turn = f.turn; h.budget = w.budget[h.round]; }
+                else h.query = -1;
+            }
+            par.sync();
+            const int q = h.query;
+            par.sync();
+            if (q == -1) break;
+            if (q == -2) s.fresh();
+            if (par.lane() == 0) h.query = 0;
+            par.sync();
+            s.begin();
+        }
+        for (int i = 0; i < 16 && h.mode != MDone; ++i) s.stepOnce();
+        if (par.ballot(par.lane() == 0 && clock64() - t0 > w.cycles)) break;  // all leave together
+    }
+    par.sync();
+    u32* back = (u32*)&w.hot[slot]; const u32* from = (const u32*)&h;
+    for (u32 i = par.lane(); i < sizeof(Hot) / 4; i += P::W) back[i] = from[i];
+}
+template<int WPB, bool Heavy> __global__ void kernel(Work w) {
+    __shared__ Hot hot[WPB];
+    const int k = threadIdx.x >> 5;
+    Warp p; p.l = threadIdx.x & 31;
+    runSlot<Warp, Heavy>(w, hot[k], blockIdx.x * WPB + k, p);
+}
+
+#define CK(x) do { cudaError_t e_ = (x); if (e_ != cudaSuccess) { fprintf(stderr, "CUDA: %s at line %d\n", cudaGetErrorString(e_), __LINE__); exit(3); } } while (0)
+
+static const int WPB = 4;
+static cudaDeviceProp pr;
+static Tables T;
+
+// The raw text of a field of a flat JSON object.
+static std::string field(const std::string& l, const char* name) {
+    std::string k = std::string("\"") + name + "\"";
+    size_t i = l.find(k);
+    if (i == l.npos) return "";
+    i = l.find(':', i + k.size());
+    if (i == l.npos) return "";
+    i = l.find_first_not_of(" ", i + 1);
+    if (i == l.npos) return "";
+    if (l[i] == '"') { size_t j = i + 1; while (j < l.size() && l[j] != '"') j += l[j] == '\\' ? 2 : 1; return l.substr(i, j - i + 1); }
+    size_t j = l.find_first_of(",}", i);
+    return l.substr(i, j - i);
+}
+struct Item { std::string id; bool json; const char* bad; Fig fig; };
+struct Batch { std::vector<Item> items; bool grouped, flush; };   // one group, or a mark to answer everything
+
+// Reads ahead on its own thread, a limited number of groups.
+struct Reader {
+    std::mutex m; std::condition_variable cv; std::deque<Batch> q; bool end = false;
+    void put(Batch&& b) { std::unique_lock<std::mutex> l(m); cv.wait(l, [&] { return q.size() < 200000; }); q.push_back(std::move(b)); cv.notify_all(); }
+    void run(FILE* f) {
+        static char line[8192];
+        Batch cur; cur.grouped = cur.flush = false; std::string last;
+        auto close = [&] { if (!cur.items.empty()) { put(std::move(cur)); cur = Batch(); cur.grouped = cur.flush = false; } last.clear(); };
+        while (fgets(line, sizeof line, f)) {
+            std::string l = line;
+            while (!l.empty() && (l.back() == '\n' || l.back() == '\r')) l.pop_back();
+            if (l.empty()) { close(); Batch b; b.grouped = false; b.flush = true; put(std::move(b)); continue; }
+            Item x; x.json = l[0] == '{';
+            std::string sfen, group;
+            if (x.json) {
+                x.id = field(l, "id"); sfen = field(l, "sfen"); group = field(l, "group");
+                if (sfen.size() > 1) sfen = sfen.substr(1, sfen.size() - 2);
+            } else { size_t t = l.find('\t'); if (t == l.npos) t = l.size() - 1; x.id = group = l.substr(0, t); sfen = l.substr(t + 1); }
+            memset(&x.fig, 0, sizeof x.fig);
+            x.bad = parseSfen(T, sfen.c_str(), x.fig.b, x.fig.turn);
+            if (group.empty() || group != last || cur.items.size() >= 4096) close();
+            if (!x.bad && !cur.items.empty() && !cur.items[0].bad && stockSum(x.fig.b) != stockSum(cur.items[0].fig.b)) close();  // not the same figure
+            cur.items.push_back(std::move(x)); cur.grouped = !group.empty(); last = group;
+            if (group.empty()) close();
+        }
+        close();
+        std::unique_lock<std::mutex> l(m); end = true; cv.notify_all();
+    }
+};
+
+int main(int argc, char** argv) {
+    std::string in, out; std::vector<u32> rounds = {300, 90000};
+    u32 nodes = 2000000, buckets = 65536, limit = ~0u; bool quick = false; int ms = 60, wps = 12;
+    for (int i = 1; i < argc; ++i) {
+        std::string a = argv[i]; const size_t e = a.find('='); const std::string k = a.substr(0, e), v = e == a.npos ? "" : a.substr(e + 1);
+        if (k == "nodes") nodes = strtoul(v.c_str(), 0, 10);
+        else if (k == "rounds") { rounds.clear(); for (size_t j = 0; j < v.size();) { rounds.push_back(strtoul(v.c_str() + j, 0, 10)); j = v.find(',', j); if (j == v.npos) break; ++j; } }
+        else if (k == "buckets") buckets = strtoul(v.c_str(), 0, 10);
+        else if (k == "group") limit = strtoul(v.c_str(), 0, 10);
+        else if (k == "quick") quick = v != "0";
+        else if (k == "wps") wps = atoi(v.c_str());
+        else if (k == "slice") ms = atoi(v.c_str());
+        else if (k == "in") in = v;
+        else if (k == "out") out = v;
+        else { fprintf(stderr, "bad argument %s\n", argv[i]); return 2; }
+    }
+    if (quick) nodes = mn(nodes, QuickProof);
+    while (!rounds.empty() && rounds.back() >= nodes) rounds.pop_back();
+    rounds.push_back(nodes);
+    if (!nodes || nodes >= 1u << 28 || buckets < 8192 || (buckets & (buckets - 1)) || wps < WPB || rounds.size() > 8) { fprintf(stderr, "bad argument\n"); return 2; }
+    FILE* fi = in.empty() ? stdin : fopen(in.c_str(), "r");
+    FILE* fo = out.empty() ? stdout : fopen(out.c_str(), "w");
+    if (!fi || !fo) { fprintf(stderr, "cannot open a file\n"); return 2; }
+    initTables(T);
+    CK(cudaSetDeviceFlags(cudaDeviceScheduleBlockingSync));  // do not spin a CPU core
+    CK(cudaGetDeviceProperties(&pr, 0));
+    const bool heavy = !quick;
+    const int blocks = pr.multiProcessorCount * wps / WPB, slots = blocks * WPB;
+    const u32 ringG = 1 << 17, ringQ = 1 << 19;  // groups and questions on the card at a time
+    size_t fr, tot; CK(cudaMemGetInfo(&fr, &tot));
+    const size_t need = (size_t)slots * (sizeof(Slow) + sizeof(Hot) + (size_t)buckets * 64 + buckets / 8) + (size_t)ringQ * (sizeof(Fig) + sizeof(Res)) + ringG * 17;
+    fprintf(stderr, "%s: %d searches, %.0f MB of %.0f MB free\n", pr.name, slots, need / 1e6, fr / 1e6);
+    if (need + 200000000 > fr) { fprintf(stderr, "not enough memory: lower wps or buckets\n"); return 4; }
+    Work w; memset(&w, 0, sizeof w);
+    Tables* dT; Fig* dF; Group* dG; u32* dC;
+    CK(cudaMalloc(&dT, sizeof T)); CK(cudaMemcpy(dT, &T, sizeof T, cudaMemcpyHostToDevice));
+    CK(cudaMalloc(&dF, (size_t)ringQ * sizeof(Fig))); CK(cudaMalloc(&w.res, (size_t)ringQ * sizeof(Res)));
+    CK(cudaMalloc(&dG, ringG * sizeof(Group))); CK(cudaMalloc(&w.over, ringG)); CK(cudaMemset(w.over, 0, ringG));
+    CK(cudaMalloc(&dC, 8)); CK(cudaMemset(dC, 0, 8));
+    CK(cudaMalloc(&w.hot, slots * sizeof(Hot))); CK(cudaMalloc(&w.slow, slots * sizeof(Slow)));
+    CK(cudaMalloc(&w.tt, (size_t)slots * buckets * 64)); CK(cudaMalloc(&w.live, (size_t)slots * buckets / 8));
+    {
+        std::vector<Hot> idle(slots); memset(idle.data(), 0, slots * sizeof(Hot));
+        for (auto& h : idle) { h.query = -1; h.group = -1; h.mode = MDone; }
+        CK(cudaMemcpy(w.hot, idle.data(), slots * sizeof(Hot), cudaMemcpyHostToDevice));
+    }
+    w.T = dT; w.figs = dF; w.groups = dG; w.next = dC; w.done = dC + 1; w.ring = ringG; w.buckets = buckets; w.limit = limit;
+    w.cycles = (long long)ms * pr.clockRate;
+    w.rounds = (int)rounds.size(); for (int i = 0; i < w.rounds; ++i) w.budget[i] = rounds[i];
+
+    Reader rd; std::thread th([&] { rd.run(fi); });
+    struct Live { std::vector<Item> items; u32 first; bool over; };
+    std::deque<Live> live;             // groups base .. base + live.size() - 1, oldest first
+    u32 base = 0, headQ = 0, usedQ = 0, finished = 0, seen = 0;
+    bool flushing = false, end = false;
+    unsigned long long total = 0, questions = 0, launches = 0, starved = 0;
+    std::vector<Res> res(ringQ); std::vector<u8> over(ringG);
+    static const char* reason[] = {"skipped", "", "", "nodes", "depth", "moves", "inconsistent proof", "open", "nodes"};
+    const auto t0 = std::chrono::steady_clock::now();
+    auto since = [&] { return std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count(); };
+    double busyEnd = 0; unsigned long long busyNodes = 0; bool dry = false;
+    for (;;) {
+        // Take up new groups while there is room.
+        std::vector<Fig> nf; std::vector<Res> nr; std::vector<Group> ng; const u32 startQ = headQ, startG = base + (u32)live.size();
+        {
+            std::unique_lock<std::mutex> l(rd.m);
+            if (live.empty() && !flushing) rd.cv.wait(l, [&] { return !rd.q.empty() || rd.end; });
+            while (!flushing && !rd.q.empty() && live.size() < ringG / 2) {
+                Batch& b = rd.q.front();
+                if (b.flush) { flushing = true; rd.q.pop_front(); break; }
+                const u32 n = (u32)b.items.size();
+                if (headQ + n > ringQ) {  // groups lie in one piece: skip the end of the ring
+                    if (!ng.empty()) break;
+                    if (usedQ + (ringQ - headQ) + n > ringQ) break;
+                    // The places skipped are given back with the group that follows them.
+                }
+                const u32 skip = headQ + n > ringQ ? ringQ - headQ : 0;
+                if (usedQ + skip + n > ringQ / 2) break;
+                if (skip) break;
+                Group g; g.first = headQ; g.count = n; g.round = b.grouped ? 0 : (u32)w.rounds - 1; g.pad = 0;
+                for (auto& x : b.items) { nf.push_back(x.fig); Res r; r.result = x.bad ? 9 : 0; r.nodes = 0; r.depth = 0; nr.push_back(r); }
+                ng.push_back(g); headQ += n; usedQ += n;
+                Live v; v.items = std::move(b.items); v.first = g.first; v.over = false; live.push_back(std::move(v));
+                rd.q.pop_front();
+            }
+            if (ng.empty() && !rd.q.empty() && !rd.q.front().flush && headQ + rd.q.front().items.size() > ringQ && usedQ <= ringQ / 2) headQ = 0;
+            end = rd.end && rd.q.empty();
+            rd.cv.notify_all();
+        }
+        if (!ng.empty()) {
+            CK(cudaMemcpy(dF + startQ, nf.data(), nf.size() * sizeof(Fig), cudaMemcpyHostToDevice));
+            CK(cudaMemcpy(w.res + startQ, nr.data(), nr.size() * sizeof(Res), cudaMemcpyHostToDevice));
+            for (size_t i = 0; i < ng.size();) {
+                const u32 at = (startG + (u32)i) % ringG; const size_t n = std::min(ng.size() - i, (size_t)(ringG - at));
+                CK(cudaMemcpy(dG + at, &ng[i], n * sizeof(Group), cudaMemcpyHostToDevice));
+                CK(cudaMemset(w.over + at, 0, n));
+                i += n;
+            }
+        }
+        if (live.empty()) {
+            if (flushing) { fprintf(fo, "\n"); fflush(fo); flushing = false; continue; }
+            if (end) break;
+            continue;
+        }
+        w.count = base + (u32)live.size();
+        if (heavy) kernel<WPB, true><<<blocks, WPB * 32>>>(w); else kernel<WPB, false><<<blocks, WPB * 32>>>(w);
+        CK(cudaGetLastError());
+        u32 c[2]; CK(cudaMemcpy(c, dC, 8, cudaMemcpyDeviceToHost));
+        ++launches;
+        if (end && !dry && c[0] >= w.count) {  // from here on searches run idle
+            dry = true; busyEnd = since(); busyNodes = total;
+            CK(cudaMemcpy(res.data(), w.res, (size_t)ringQ * sizeof(Res), cudaMemcpyDeviceToHost));
+            for (auto& v : live) for (size_t i = 0; i < v.items.size() && !v.over; ++i) busyNodes += res[v.first + i].nodes;
+        }
+        if (c[0] > w.count) { c[0] = w.count; CK(cudaMemcpy(dC, c, 4, cudaMemcpyHostToDevice)); ++starved; }
+        if (c[1] == finished) continue;
+        finished = c[1];
+        CK(cudaMemcpy(over.data(), w.over, ringG, cudaMemcpyDeviceToHost));
+        CK(cudaMemcpy(res.data(), w.res, (size_t)ringQ * sizeof(Res), cudaMemcpyDeviceToHost));
+        for (size_t g = 0; g < live.size(); ++g) {
+            Live& v = live[g];
+            if (v.over || !over[(base + (u32)g) % ringG]) continue;
+            v.over = true;
+            for (size_t i = 0; i < v.items.size(); ++i) {
+                const Res& x = res[v.first + i]; const Item& it = v.items[i]; const int r = x.result;
+                total += x.nodes; ++questions;
+                if (!it.json) { fprintf(fo, "%s\t%d\t%u\t%d\n", it.id.c_str(), r, x.nodes, x.depth); continue; }
+                fprintf(fo, "{\"id\":%s", it.id.empty() ? "null" : it.id.c_str());
+                if (r == 9) fprintf(fo, ",\"verdict\":\"error\",\"error\":\"%s\"", it.bad);
+                else if (r == RMate || r == RNoMate) fprintf(fo, ",\"verdict\":\"%s\",\"state\":\"proven\",\"nodes\":%u", r == RMate ? "mate" : "nomate", x.nodes);
+                else if (r == RContra) fprintf(fo, ",\"verdict\":\"error\",\"error\":\"inconsistent proof\"");
+                else fprintf(fo, ",\"verdict\":\"unknown\",\"reason\":\"%s\",\"nodes\":%u", reason[r], x.nodes);
+                fprintf(fo, ",\"engine\":\"toki-gpu\"}\n");
+            }
+            ++seen;
+        }
+        fflush(fo);
+        while (!live.empty() && live.front().over) { usedQ -= (u32)live.front().items.size(); live.pop_front(); ++base; }
+    }
+    th.join();
+    const double s = since();
+    fprintf(stderr, "%u figures, %llu questions, %llu nodes, %.2f s (all taken up after %.2f s, until then %.2f Mnodes/s), %llu launches, %.0f figures/s, %.2f Mnodes/s\n",
+            seen, questions, total, s, busyEnd, busyEnd > 0 ? busyNodes / busyEnd / 1e6 : 0, launches, seen / s, total / s / 1e6);
+#ifdef PROF
+    unsigned long long pt[8]; CK(cudaMemcpyFromSymbol(pt, profT, sizeof pt)); double sum = 0; for (int i = 0; i < 7; ++i) sum += pt[i];
+    const char* nm[] = {"checks", "evasions", "flights", "mate1", "children", "select", "back"};
+    for (int i = 0; i < 7; ++i) fprintf(stderr, "  %-9s %5.1f %%  %6.0f clocks a node\n", nm[i], 100 * pt[i] / sum, (double)pt[i] / total);
+#endif
+    if (fo != stdout) fclose(fo);
+    return 0;
+}

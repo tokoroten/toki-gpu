@@ -1,3 +1,13 @@
+# toki-gpu
+
+詰将棋エンジン [Toki](https://github.com/NyaanNyaan/Toki)（CC0）の「詰むか」の探索を CUDA に移し、NVIDIA の GPU で多数の図を同時に解くプログラムです。Toki とは別に開発を進める非公式のハードフォークで、Toki の作者とは関係ありません。
+
+- `gpu/` … GPU 版。使い方・仕組み・照合と速度は [gpu/README.md](gpu/README.md)
+- `src/tsume/` … JSON Lines で問いを受ける CPU 版 `toki-batch`。説明は [src/tsume/README.md](src/tsume/README.md)
+- それ以外 … 元の Toki。以下は元の README です。配布ファイルは Toki 本家のもので、GPU 版は入っていません。
+
+---
+
 # Toki
 
 Toki は詰将棋の解図・検討用の USI エンジンです。**将棋所** や **ShogiGUI** から利用できます。

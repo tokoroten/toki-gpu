@@ -2,3 +2,7 @@
 /build*/
 __pycache__/
 *.pyc
+/toki-gpu.exe
+/toki-gpu.exp
+/toki-gpu.lib
+*.obj
