@@ -11,7 +11,7 @@ static std::string men(B3 m) { std::string r; while (any(m)) { const int s = pop
 int main(int argc, char** argv) {
     const u32 nodes = atoi(argv[1]), buckets = 16384; const int most = atoi(argv[2]), jobs = atoi(argv[3]);
     static Tables T; initTables(T);
-    struct Item { std::string id; Bd b; int turn, bad, root, state, asked, len, amari = -1; bool known = false, asked2 = false, idleAsked = false; B3 idle, open; u64 n, part[3]; };
+    struct Item { std::string id; Bd b; int turn, bad, root, state, asked, len, amari = -1; bool known = false, asked2 = false, idleAsked = false; B3 idle = zero3(), open = zero3(); u64 n, part[3]; };
     std::vector<Item> in;
     for (std::string l; std::getline(std::cin, l);) { const auto t = l.find('\t'); Item x; x.id = l.substr(0, t); x.bad = parseSfen(T, l.c_str() + t + 1, x.b, x.turn) != 0; x.root = x.asked = 0; x.state = 2; x.n = 0; x.len = -1; x.part[0] = x.part[1] = x.part[2] = 0; in.push_back(x); }
     Yozume::Want want; want.region = want.yozume = want.inert = true; if (argc > 4) want.first = true;   // as screen

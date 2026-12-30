@@ -16,6 +16,9 @@ if got['good has'].get('hasYozume') not in ('yes', 'no', 'open'): fail.append('h
 if got['good length'].get('mateLen') != 1 or 'hasYozume' in got['good length']: fail.append('mateLen')
 if got['inert'].get('inert') != [{'square': '1i', 'piece': 'bP'}] or got['inert'].get('amari') != 'no' or 'hasYozume' in got['inert']: fail.append('inert')
 if got['screen'].get('flaw') != 'inert': fail.append('screen')
+mixed = '7lk/7p1/9/7N1/9/9/9/9/9 b P 1'        # a pawn drop mates: only with ufz=allow. The refused line before them must not hide the difference
+_, g = ask([json.dumps({'id': 0, 'group': 'g', 'sfen': 'bad'}), json.dumps({'id': 1, 'group': 'g', 'sfen': mixed}), json.dumps({'id': 2, 'group': 'g', 'sfen': mixed, 'ufz': 'allow'})], 'hash=1')
+if [g[k]['verdict'] for k in '012'] != ['error', 'nomate', 'mate']: fail.append('group after a refused line')
 if got.get('8', {}).get('verdict') != 'error': fail.append('field given twice')
 for a in ('hash=0', 'hash=x', 'nodes=0', 'rounds=5,3', 'yozume=true', 'rulef=tsume', 'threads=2', 'foo'):
     if ask([], a)[0] != 2: fail.append('argument ' + a)

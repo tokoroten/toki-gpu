@@ -15,6 +15,7 @@ enum { KProve = 0, KLength = 1, KUseless = 2 };   // kinds of questions
 // KUseless: is an interposition on the square qlo futile where the mate takes qhi plies?
 enum { LEnter = 10, LSelect, LReturn, LFutile, LNeutral, LPrior, LBool };
 static const int Never = 4000, MaxLen = 400, LFrames = 1000;
+static_assert(MaxLen + 2 < Never && Never < 32767, "lengths are kept in 16 bits");
 
 struct Bound {   // 32 bytes, as Interval
     u64 key; u32 hand; short low, high; u16 best; short at; u16 effort, pad; u32 pn, dn;
@@ -94,15 +95,19 @@ template<class P> struct Length {
     }
 
     // ---- frames, by lane 0
+    HD bool full() { if (h.ply + 1 < LFrames) return false; h.result = RDepth; h.mode = MDone; return true; }   // one frame is kept back
     HD void push(int side, int limit, u32 thp, u32 thd) {
+        if (full()) return;
         LFrame& f = fr(++h.ply);
         f.kind = LSelect; f.side = side; f.limit = limit; f.thp = thp; f.thd = thd;
         h.mode = LEnter;
     }
-    HD void pushPart(int kind, int node) {
-        LFrame& f = fr(++h.ply);
+    HD LFrame& pushPart(int kind, int node) {
+        const bool no = full();
+        LFrame& f = fr(no ? LFrames : ++h.ply);   // the frame kept back is written, never read
         f.kind = kind; f.node = node; f.stage = 0;
-        h.mode = kind;
+        if (!no) h.mode = kind;
+        return f;
     }
     HD void tell(bool x) { h.flag = x; h.mode = LBool; }          // a part is done
     HD void back(const Val& v) { h.ret = v; h.mode = LReturn; }   // a node is done
@@ -151,7 +156,7 @@ template<class P> struct Length {
         u32 pref = 0;
         if (!part) {
             const Val v = look(key, hand, side, limit, 1, &pref);
-            if (!v.pn || !v.dn) { par.sync(); if (par.lane() == 0) { f.key = 0; back(v); } par.sync(); return; }
+            if (!v.pn || !v.dn) { par.sync(); if (par.lane() == 0) { f.base = -1; back(v); } par.sync(); return; }
         }
         if (h.nodes >= h.limit) { stop(RNodes); return; }
         if (ply >= LFrames - 4) { stop(RDepth); return; }
@@ -172,7 +177,7 @@ template<class P> struct Length {
                 int i = reg;
                 while (i < n && mTo(g.k.mv[base + i]) != h.qlo) ++i;
                 if (i == n) { h.result = RContra; h.mode = MDone; }
-                else { pushPart(LFutile, ply); fr(h.ply).drop = g.k.mv[base + i]; fr(h.ply).low = reg ? 2 : 0; fr(h.ply).high = limit; }
+                else { LFrame& q = pushPart(LFutile, ply); q.drop = g.k.mv[base + i]; q.low = reg ? 2 : 0; q.high = limit; }
             }
             par.sync();
             return;
@@ -243,8 +248,7 @@ template<class P> struct Length {
                     if (dn) { p.idx = i; p.best = dn; p.rank = pn; p.sum = linear_cost(false, pn, dn); p.largest = pn - p.sum; p.second = Inf; p.active = 1; break; }
                     // It lasts too long: is it futile?
                     fr(h.ply).choice = i;
-                    pushPart(LFutile, h.ply);
-                    LFrame& q = fr(h.ply);
+                    LFrame& q = pushPart(LFutile, h.ply);
                     q.drop = g.k.mv[base + i]; q.low = reg ? 2 : 0; q.high = len;
                     return;
                 }
@@ -273,7 +277,7 @@ template<class P> struct Length {
     HD void giveBack() {   // lane 0
         const LFrame& f = fr(h.ply);
         const Val v = h.ret;
-        if (f.key) { store(f.key, f.hand, f.limit, v, h.nodes - f.begin); h.top = f.base; if (h.result == RContra) { h.mode = MDone; return; } }
+        if (f.base >= 0) { store(f.key, f.hand, f.limit, v, h.nodes - f.begin); h.top = f.base; if (h.result == RContra) { h.mode = MDone; return; } }
         if (!h.ply) {
             if (!v.pn) { h.result = RMate; h.maxPly = v.len; h.mode = MDone; return; }
             const int next = f.limit + 2;
@@ -298,8 +302,7 @@ template<class P> struct Length {
             if (!v.pn) { ++p.i; h.mode = LPrior; }
             else if (!mDrop(m)) tell(false);
             else {
-                pushPart(LFutile, p.node);
-                LFrame& q = fr(h.ply);
+                LFrame& q = pushPart(LFutile, p.node);
                 q.drop = m; q.low = p.floor; q.high = p.limit;
             }
         }
@@ -308,8 +311,7 @@ template<class P> struct Length {
     // ---- Solver::Impl::neutral: the checker takes the block, which goes back to the defender. Is that
     // position mate within the limit? Lane 0, at the node of the defender.
     HD void startNeutral(int node, u32 drop, int limit) {
-        pushPart(LNeutral, node);
-        LFrame& f = fr(h.ply);
+        LFrame& f = pushPart(LNeutral, node);
         f.drop = drop; f.limit = limit; f.i = 0; f.take[0] = f.take[1] = 0;
         if (limit < 0) return;
         const int t = mTo(drop), c = first(attackers(T, Now(h.b), h.b.king, Atk, h.b.occ)), p = h.b.cell[c] & 15;
@@ -366,8 +368,7 @@ template<class P> struct Length {
         f.mid = f.low + (f.high - f.low) / 4 * 2;
         f.stage = 4;
         const int node = f.node, mid = f.mid; const u32 drop = f.drop;
-        pushPart(LPrior, node);
-        LFrame& q = fr(h.ply);
+        LFrame& q = pushPart(LPrior, node);
         q.drop = drop; q.limit = mid; q.i = 0; q.ignored = -1; q.floor = 0;
     }
     // The part on top has the answer h.flag.

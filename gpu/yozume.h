@@ -11,6 +11,8 @@
 #pragma once
 #include "length.h"
 #include <algorithm>
+#include <array>
+#include <cstring>
 #include <map>
 #include <memory>
 #include <set>
@@ -45,6 +47,7 @@ struct Yozume {
     }
     std::vector<Ask> asks;    // to be answered; the caller takes them away
     int questions = 0;
+    bool contradiction = false;   // two proofs disagree: an error, never an open question
     int length = -1;          // plies of the shortest mate, -1 if not known
     bool done() const { return over; }
     int state() const { return result; }
@@ -56,15 +59,20 @@ struct Yozume {
 
     // result: RMate, RNoMate or anything else for undecided. len: the length found.
     void answer(int id, int r, int len) {
+        contradiction |= r == RContra;
         got[id] = r == RMate ? 1 : r == RNoMate ? 0 : 2; plies[id] = len;
         if (phase == Root) length = r == RMate ? len : -1;
         if (--waiting) return;
+        if (contradiction) { over = true; asks.clear(); return; }
         if (questions - before > most) { if (phase < Marks) finish(Open); else whole = narrow = false; }
         step();
     }
 
 private:
     enum Phase { Root, Walk, Blocks, Wrong, Marks, Checks, Solve, Replies, Close, Prevent };
+    // Positions are told apart by all their men. The key only makes that quick.
+    typedef std::array<u8, 81> Men;
+    static Men all(const Bd& b) { Men m; memcpy(m.data(), b.cell, 81); return m; }
     struct Edge { u32 move; int to; };
     struct Node { Bd b; int side, plies; bool amari = false, clean = false, main = false; std::vector<Edge> edges; std::vector<u32> moves; std::vector<int> asked; };
     struct Item { int node; u32 move; Bd b; int id; };
@@ -73,7 +81,7 @@ private:
     Bd root; Phase phase; bool over = false; int result = Open, waiting = 0;
     std::vector<signed char> got; std::vector<int> plies; int before = 0;
     std::vector<Node> node; size_t from = 0, to = 0;      // the nodes of this wave
-    std::map<std::tuple<u64, u32, u32, int>, int> places;
+    std::map<std::tuple<u64, Men, u32, u32, int>, int> places;
     std::vector<Item> left; size_t round = 0; bool drops = false;
 
     // The question of other solutions is settled. With nothing else to look for that is all.
@@ -89,7 +97,7 @@ private:
         return id;
     }
     int enter(const Bd& b, int side, int plies) {
-        const auto key = std::make_tuple(side == Atk ? b.key : b.key ^ SideKey, b.hand[Atk], b.hand[Def], plies);
+        const auto key = std::make_tuple(side == Atk ? b.key : b.key ^ SideKey, all(b), b.hand[Atk], b.hand[Def], plies);
         const auto it = places.find(key);
         if (it != places.end()) return it->second;
         const int n = (int)node.size();
@@ -200,7 +208,7 @@ private:
             if (t == Flaw) { finish(Yes); return; }
             drops |= t == Drops;
         }
-        std::map<std::tuple<u64, u32>, char> seen;
+        std::map<std::tuple<u64, Men, u32>, char> seen;
         for (size_t i = 0; i < node.size(); ++i) {
             const Node& n = node[i];
             if (!counts(n) || n.plies < 3) continue;
@@ -209,7 +217,7 @@ private:
                 for (const Edge& x : n.edges) correct |= x.move == m;
                 if (correct) continue;
                 const Bd c = after(n.b, Atk, m);
-                if (seen.emplace(std::make_tuple(c.key, c.hand[Atk]), 1).second) left.push_back({(int)i, m, c, -1});
+                if (seen.emplace(std::make_tuple(c.key, all(c), c.hand[Atk]), 1).second) left.push_back({(int)i, m, c, -1});
             }
         }
         for (Item& x : left) x.id = ask(KProve, x.b, Def, 0, 0, budgets[0]);
@@ -266,7 +274,7 @@ private:
     B3 still = zero3();
     bool whole = true, narrow = true, solved = false;                 // whole: nothing undecided, narrow: few questions so far
     std::vector<Place> place; size_t lo = 0, hi = 0;
-    std::set<std::tuple<u64, u32, u32, int>> visited;
+    std::set<std::tuple<u64, Men, u32, u32, int>> visited;
     std::vector<Reply> reply; std::vector<Removal> removal; std::vector<size_t> now; size_t at = 0, batch = 8;
     static bool isKing(const Bd& b, int s) { return (b.cell[s] & 15) == King; }
     void use(int s) { still = andn(still, sqb(s)); }
@@ -292,7 +300,7 @@ private:
         }
     }
     // The checks not in 'fine' are wrong. Which replies to them need a man that is idle so far?
-    std::set<std::tuple<u64, u32, u32, int, u32, u32, u32>> replied;
+    std::set<std::tuple<u64, Men, u32, u32, int, u32, u32, u32>> replied;
     void wrongChecks(const Bd& b, int plies, const std::vector<u32>& checks, const std::vector<u32>& fine) {
         for (u32 m : checks) {
             if (std::find(fine.begin(), fine.end(), m) != fine.end()) continue;
@@ -305,12 +313,12 @@ private:
                 if (!any(men)) continue;
                 if (plies < 3) { still = andn(still, men); continue; }
                 const Bd a = after(c, Def, r);
-                if (replied.emplace(std::make_tuple(a.key, a.hand[Atk], a.hand[Def], plies, men.a, men.b, men.c)).second) reply.push_back({a, plies - 2, -1, men});
+                if (replied.emplace(std::make_tuple(a.key, all(a), a.hand[Atk], a.hand[Def], plies, men.a, men.b, men.c)).second) reply.push_back({a, plies - 2, -1, men});
             }
         }
     }
     void visit(const Bd& b, int side, int plies) {
-        if (!visited.emplace(std::make_tuple(side == Atk ? b.key : b.key ^ SideKey, b.hand[Atk], b.hand[Def], plies)).second) return;
+        if (!visited.emplace(std::make_tuple(side == Atk ? b.key : b.key ^ SideKey, all(b), b.hand[Atk], b.hand[Def], plies)).second) return;
         place.push_back({b, side, plies, {}, {}});
         see(b);
     }
@@ -414,7 +422,7 @@ private:
     // (e): the man goes to the defender's hand.
     void remove() {
         at = 0; batch = 8;
-        std::set<std::tuple<u64, u32, u32, int, int>> seen;
+        std::set<std::tuple<u64, Men, u32, u32, int, int>> seen;
         const int cap = std::max(45, length);
         for (const Place& p : place) if (p.side == Atk && !p.moves.empty())
             for (B3 men = still; any(men);) {
@@ -428,7 +436,7 @@ private:
                     const bool illegal = mTo(m) == sq ? mDrop(m) || side == Atk : mDrop(m) ? mBefore(m) == Pawn : between(mFrom(m), mTo(m), sq);
                     if (!illegal) continue;
                     const Bd c = after(w, Atk, m); const int limit = cap - (length - p.left) - 1;
-                    if (seen.emplace(std::make_tuple(c.key, c.hand[Atk], c.hand[Def], limit, sq)).second) removal.push_back({c, sq, limit, -1, 0});
+                    if (seen.emplace(std::make_tuple(c.key, all(c), c.hand[Atk], c.hand[Def], limit, sq)).second) removal.push_back({c, sq, limit, -1, 0});
                 }
             }
     }

@@ -42,9 +42,9 @@ struct Res { int result; u32 nodes; int depth; };
 struct Group { u32 first, count, round, pad; };
 struct Work {
     const Tables* T; const Fig* figs; Res* res; const Group* groups; u8* over;
-    u32* next; u32* done;
+    u64* next; u64* done;   // running numbers of groups: a long-lived process passes 2^32
     Hot* hot; Slow* slow; Bucket* tt; u32* live;
-    u32 count, ring, buckets, limit; long long cycles; int rounds; u32 budget[8];
+    u64 count; u32 ring, buckets, limit; int quick; long long cycles; int rounds; u32 budget[8];
 };
 HD bool undecided(int r) { return r == 0 || (r >= RNodes && r < 9 && r != RContra); }
 
@@ -69,10 +69,10 @@ __device__ bool nextItem(const Work& w, Hot& h) {
                 if (undecided(w.res[g.first + h.item].result)) return true;
             }
             w.over[h.group] = 1;
-            atomicAdd(w.done, 1);
+            atomicAdd(w.done, 1ull);
             h.group = -1;
         }
-        const u32 q = atomicAdd(w.next, 1);  // the host puts it back to count if too high
+        const u64 q = atomicAdd(w.next, 1ull);  // the host puts it back to count if too high
         if (q >= w.count) return false;
         h.group = (int)(q % w.ring);
         h.item = -1;
@@ -94,7 +94,7 @@ template<class P, int Kind> __device__ __forceinline__ void runSlot(const Work& 
     par.sync();
     for (;;) {
         if (h.mode == MDone) {
-            const int p = Kind != First && h.query >= 0 && !(Kind == Every && h.kind) ? s.nextPass() : -1;
+            const int p = Kind != First && !w.quick && h.query >= 0 && !(Kind == Every && h.kind) ? s.nextPass() : -1;
             par.sync();
             if (p >= 0) {
                 if (par.lane() == 0) h.b = w.figs[w.groups[h.group].first + h.item].b;
@@ -298,8 +298,11 @@ struct Reader {
             if (x.yozume && x.bad.empty() && x.fig.turn != Atk) x.bad = "post MinLength needs the attacker to move on the GPU";
             if (x.yozume) group.clear();
             if (group.empty() || group != last || cur.items.size() >= 4096) close();
-            if (x.bad.empty() && !cur.items.empty() && cur.items[0].bad.empty() &&
-                (stockSum(x.fig.b) != stockSum(cur.items[0].fig.b) || x.fig.pawnMate != cur.items[0].fig.pawnMate)) close();  // not the same figure
+            if (x.bad.empty()) {   // the first good line of the group tells what the others are compared with
+                const Item* a = nullptr;
+                for (const Item& y : cur.items) if (y.bad.empty()) { a = &y; break; }
+                if (a && (stockSum(x.fig.b) != stockSum(a->fig.b) || x.fig.pawnMate != a->fig.pawnMate)) close();  // not the same figure
+            }
             cur.items.push_back(std::move(x)); cur.grouped = !group.empty(); last = group;
             if (group.empty()) close();
         }
@@ -357,11 +360,11 @@ int main(int argc, char** argv) {
     fprintf(stderr, "%s: %d searches, %.0f MB of %.0f MB free\n", pr.name, slots, need / 1e6, fr / 1e6);
     if (need + 200000000 > fr) { fprintf(stderr, "not enough memory: lower wps or buckets\n"); return 4; }
     Work w; memset(&w, 0, sizeof w);
-    Tables* dT; Fig* dF; Group* dG; u32* dC;
+    Tables* dT; Fig* dF; Group* dG; u64* dC;
     CK(cudaMalloc(&dT, sizeof T)); CK(cudaMemcpy(dT, &T, sizeof T, cudaMemcpyHostToDevice));
     CK(cudaMalloc(&dF, (size_t)ringQ * sizeof(Fig))); CK(cudaMalloc(&w.res, (size_t)ringQ * sizeof(Res)));
     CK(cudaMalloc(&dG, ringG * sizeof(Group))); CK(cudaMalloc(&w.over, ringG)); CK(cudaMemset(w.over, 0, ringG));
-    CK(cudaMalloc(&dC, 8)); CK(cudaMemset(dC, 0, 8));
+    CK(cudaMalloc(&dC, 16)); CK(cudaMemset(dC, 0, 16));
     CK(cudaMalloc(&w.hot, slots * sizeof(Hot))); CK(cudaMalloc(&w.slow, slots * sizeof(Slow)));
     CK(cudaMalloc(&w.tt, (size_t)slots * buckets * 64)); CK(cudaMalloc(&w.live, (size_t)slots * buckets / 8));
     {
@@ -369,7 +372,7 @@ int main(int argc, char** argv) {
         for (auto& h : idle) { h.query = -1; h.group = -1; h.mode = MDone; }
         CK(cudaMemcpy(w.hot, idle.data(), slots * sizeof(Hot), cudaMemcpyHostToDevice));
     }
-    w.T = dT; w.figs = dF; w.groups = dG; w.next = dC; w.done = dC + 1; w.ring = ringG; w.buckets = buckets; w.limit = limit;
+    w.T = dT; w.figs = dF; w.groups = dG; w.next = dC; w.done = dC + 1; w.ring = ringG; w.buckets = buckets; w.limit = limit; w.quick = quick;
     w.cycles = (long long)ms * pr.clockRate;
     w.rounds = (int)rounds.size(); for (int i = 0; i < w.rounds; ++i) w.budget[i] = rounds[i];
 
@@ -383,7 +386,7 @@ int main(int argc, char** argv) {
     std::vector<u32> budgets; for (u32 n : {300u, 3000u}) if (n < yNodes) budgets.push_back(n);
     budgets.push_back(yNodes);
     std::deque<Live> live;             // groups base .. base + live.size() - 1, oldest first
-    u32 base = 0, headQ = 0, usedQ = 0, finished = 0, seen = 0;
+    u64 base = 0, finished = 0; u32 headQ = 0, usedQ = 0, seen = 0;
     bool flushing = false, end = false, lengths = false;
     static const char* reason[] = {"skipped", "", "", "nodes", "depth", "moves", "inconsistent proof", "open", "nodes"};
     // The answer to one figure. other: -1 if not asked for other solutions.
@@ -425,7 +428,7 @@ int main(int argc, char** argv) {
                     b.items.push_back(std::move(x)); own.push_back(std::move(b)); ++j.out;
                 }
                 j.y->asks.clear();
-                if (j.y->done()) { j.told = true; tell(j.item, j.root, j.y->state(), &j); ++seen; --jobs; }
+                if (j.y->done()) { j.told = true; if (j.y->contradiction) j.root.result = RContra; tell(j.item, j.root, j.y->contradiction ? -1 : j.y->state(), &j); ++seen; --jobs; }
             }
             if (j.told && !j.out) delete &j;
         }
@@ -437,7 +440,7 @@ int main(int argc, char** argv) {
     double busyEnd = 0; unsigned long long busyNodes = 0; bool dry = false;
     for (;;) {
         // Take up new groups while there is room.
-        std::vector<Fig> nf; std::vector<Res> nr; std::vector<Group> ng; const u32 startQ = headQ, startG = base + (u32)live.size();
+        std::vector<Fig> nf; std::vector<Res> nr; std::vector<Group> ng; const u32 startQ = headQ; const u64 startG = base + live.size();
         {
             std::unique_lock<std::mutex> l(rd.m);
             if (live.empty() && !flushing && own.empty() && told.empty()) rd.cv.wait(l, [&] { return !rd.q.empty() || rd.end; });
@@ -470,7 +473,7 @@ int main(int argc, char** argv) {
             CK(cudaMemcpy(dF + startQ, nf.data(), nf.size() * sizeof(Fig), cudaMemcpyHostToDevice));
             CK(cudaMemcpy(w.res + startQ, nr.data(), nr.size() * sizeof(Res), cudaMemcpyHostToDevice));
             for (size_t i = 0; i < ng.size();) {
-                const u32 at = (startG + (u32)i) % ringG; const size_t n = std::min(ng.size() - i, (size_t)(ringG - at));
+                const u32 at = (u32)((startG + i) % ringG); const size_t n = std::min(ng.size() - i, (size_t)(ringG - at));
                 CK(cudaMemcpy(dG + at, &ng[i], n * sizeof(Group), cudaMemcpyHostToDevice));
                 CK(cudaMemset(w.over + at, 0, n));
                 i += n;
@@ -483,7 +486,7 @@ int main(int argc, char** argv) {
             if (end) break;
             continue;
         }
-        w.count = base + (u32)live.size();
+        w.count = base + live.size();
         if (jobs) lengths = true;
         if (lengths) kernel<WPB, Every><<<blocks, WPB * 32>>>(w);
         else if (kind == First) kernel<WPB, First><<<blocks, WPB * 32>>>(w);
@@ -491,21 +494,21 @@ int main(int argc, char** argv) {
         else kernel<WPB, Full><<<blocks, WPB * 32>>>(w);
         CK(cudaGetLastError());
         follow();
-        u32 c[2]; CK(cudaMemcpy(c, dC, 8, cudaMemcpyDeviceToHost));
+        u64 c[2]; CK(cudaMemcpy(c, dC, 16, cudaMemcpyDeviceToHost));
         ++launches;
         if (end && !dry && c[0] >= w.count) {  // from here on searches run idle
             dry = true; busyEnd = since(); busyNodes = total;
             CK(cudaMemcpy(res.data(), w.res, (size_t)ringQ * sizeof(Res), cudaMemcpyDeviceToHost));
             for (auto& v : live) for (size_t i = 0; i < v.items.size() && !v.over; ++i) busyNodes += res[v.first + i].nodes;
         }
-        if (c[0] > w.count) { c[0] = w.count; CK(cudaMemcpy(dC, c, 4, cudaMemcpyHostToDevice)); ++starved; }
+        if (c[0] > w.count) { c[0] = w.count; CK(cudaMemcpy(dC, c, 8, cudaMemcpyHostToDevice)); ++starved; }
         if (c[1] == finished) continue;
         finished = c[1];
         CK(cudaMemcpy(over.data(), w.over, ringG, cudaMemcpyDeviceToHost));
         CK(cudaMemcpy(res.data(), w.res, (size_t)ringQ * sizeof(Res), cudaMemcpyDeviceToHost));
         for (size_t g = 0; g < live.size(); ++g) {
             Live& v = live[g];
-            if (v.over || !over[(base + (u32)g) % ringG]) continue;
+            if (v.over || !over[(base + g) % ringG]) continue;
             v.over = true;
             for (size_t i = 0; i < v.items.size(); ++i) {
                 const Res& x = res[v.first + i]; Item& it = v.items[i];
