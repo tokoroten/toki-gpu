@@ -761,9 +761,10 @@ template<class P, bool Heavy = true> struct Search {
     // ------------------------------------------------------------ table
     HD bool alive(u64 key) const { u32 i = (u32)key & mask; return (live[i >> 5] >> (i & 31)) & 1; }
     // Solver::Impl::probe without a restricted history. False: nothing known.
-    HD bool probe(u64 key, u32 hand, int ply, Val& out) const {
+    // last: the nearest node of the path with the same side to move.
+    HD bool probe(u64 key, u32 hand, int ply, Val& out, int last) const {
         if (h.path[key & 255])
-            for (int i = ply - 2; i >= 0; i -= 2)
+            for (int i = last; i >= 0; i -= 2)
                 if (g.fr[i].key == key && covers(g.fr[i].hand, hand)) {
                     out = vLose(g.fr[i].hand);
                     out.lo = out.hi = (u16)i;
@@ -884,7 +885,7 @@ template<class P, bool Heavy = true> struct Search {
         if (pass != Tactical && par.lane() == 0) {
             const u32 a = h.b.hand[Atk];
             Val v = vEst(1, 1, a);
-            if (probe(h.turn == Atk ? h.b.key : h.b.key ^ SideKey, a, 0, v) && (!v.pn || !v.dn)) stop(!v.pn ? RMate : RNoMate);
+            if (probe(h.turn == Atk ? h.b.key : h.b.key ^ SideKey, a, 0, v, -1) && (!v.pn || !v.dn)) stop(!v.pn ? RMate : RNoMate);
         }
         par.sync();
     }
@@ -992,7 +993,7 @@ template<class P, bool Heavy = true> struct Search {
                 u64 ck = key_after(T, h.b, side, m);
                 if (atk) ck ^= SideKey;
                 Val v = vEst(1, 1, ch);
-                probe(ck, ch, ply + 1, v);
+                probe(ck, ch, ply + 1, v, ply - 1);
                 hit = atk ? !v.pn : !v.dn;
                 u32 ord = 0;
                 if (v.pn && v.dn) {
@@ -1353,7 +1354,7 @@ template<class P, bool Heavy = true> struct Search {
             const int src = (v.best >> 7) & 127;
             const u32 take = mvBoard(src, mTo(m), h.b.cell[src] & 15, 0, (v.best >> 14) & 1);
             Val c = vEst(1, 1, 0);
-            if (probe(key_after(T, h.b, Atk, take) ^ SideKey, h.b.hand[Atk], ply, c) && !c.pn) {
+            if (probe(key_after(T, h.b, Atk, take) ^ SideKey, h.b.hand[Atk], ply, c, up) && !c.pn) {
                 const Val w = vWin(c.hand, c.len + 1u, take & 32767);
                 for (int j = i + 1; j < q.base + q.n; ++j) {
                     const u32 d = g.k.mv[j];

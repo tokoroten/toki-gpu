@@ -2,7 +2,7 @@
 // children of a node. The program needs no other solver and no other process: JSON lines
 // in, JSON lines out, with the fields of toki-batch (id, sfen -> id, verdict, state, nodes).
 //
-//   toki-gpu [nodes=N] [rounds=300,90000] [buckets=65536] [wps=12] [group=N] [quick=1] [slice=MS] [in=FILE] [out=FILE]
+//   toki-gpu [nodes=N] [rounds=300,90000] [buckets=65536] [wps=12] [group_nodes=N] [quick=1] [slice=MS] [in=FILE] [out=FILE]
 //
 // nodes: budget of a question. wps: searches per SM. buckets: size of each table, 64 bytes a
 // bucket. New lines are taken up while others are still being searched, and an answer is
@@ -10,7 +10,7 @@
 // Lines next to each other with the same "group" are questions about one figure: they share a
 // table, every question gets the budgets of rounds and then nodes in turn, and the first mate
 // ends the group (questions not decided by then are "skipped"), as in Session::find_yozume.
-// group=N: a group that has used N nodes without a mate is given up; what is left of it is
+// group_nodes=N: a group that has used N nodes without a mate is given up; what is left of it is
 // "skipped" too. One group is one search after another, so a long one holds up the end.
 // quick=1: only the first of Toki's passes, at most 16,384 nodes a question, about a fifth
 // faster. Questions it leaves open that Toki would have settled in the next pass: 1 in 5,000.
@@ -179,7 +179,7 @@ int main(int argc, char** argv) {
         if (k == "nodes") nodes = strtoul(v.c_str(), 0, 10);
         else if (k == "rounds") { rounds.clear(); for (size_t j = 0; j < v.size();) { rounds.push_back(strtoul(v.c_str() + j, 0, 10)); j = v.find(',', j); if (j == v.npos) break; ++j; } }
         else if (k == "buckets") buckets = strtoul(v.c_str(), 0, 10);
-        else if (k == "group") limit = strtoul(v.c_str(), 0, 10);
+        else if (k == "group_nodes") limit = strtoul(v.c_str(), 0, 10);
         else if (k == "quick") quick = v != "0";
         else if (k == "wps") wps = atoi(v.c_str());
         else if (k == "slice") ms = atoi(v.c_str());
