@@ -13,6 +13,8 @@
 // ends the group (questions not decided by then are "skipped"), as in Session::find_yozume.
 // group_nodes=N: a group that has used N nodes without a mate is given up; what is left of it is
 // "skipped" too. One group is one search after another, so a long one holds up the end.
+// hasYozume=true (or the field): for a mate, is there another solution? yes, no or open; see yozume.h.
+// yozume_nodes, yozume_max: limit of one question about it, and how many a figure may have.
 // quick=1: only the first of Toki's passes, at most 16,384 nodes a question. Questions it leaves open
 // that Toki would have settled in the next pass: 1 in 5,000.
 // hash, ufz and the fields nodes and ufz of a line are those of toki-batch. Every other option of it is
@@ -22,6 +24,7 @@
 // drives the display). Lines "number TAB sfen" give "number TAB code TAB nodes TAB depth";
 // those with the same number are a group.
 #include "search.h"
+#include "yozume.h"
 #include <cstdio>
 #include <cstdlib>
 #include <string>
@@ -186,7 +189,8 @@ static bool fields(const std::string& l, std::vector<std::pair<std::string, std:
     }
 }
 // Options of toki-batch. Each one is either obeyed or refused, never ignored: "" if it is obeyed.
-static std::string option(const std::string& k, std::string v, Fig& f, bool quick) {
+struct Extra { bool yozume = false; int rule = -1, post = -1; };   // rule 1: tsume, post 1: MinLength
+static std::string option(const std::string& k, std::string v, Fig& f, Extra& e, bool quick) {
     if (v.size() > 1 && v[0] == '"') v = v.substr(1, v.size() - 2);
     if (k == "nodes") {
         if (!number(v, 1, MaxNodes, f.nodes)) return "bad nodes (from 1 to 268435455)";
@@ -198,25 +202,35 @@ static std::string option(const std::string& k, std::string v, Fig& f, bool quic
         else return "bad ufz (allow, forbid, true or false)";
         return "";
     }
-    if (k == "rulef") return v == "none" || v == "0" ? "" : "rulef other than none is not supported on the GPU";
-    if (k == "post") return v == "None" ? "" : "post other than None is not supported on the GPU";
-    for (const char* n : {"listMoves", "region", "yozume", "hasYozume", "inert", "ufzRoute", "checkLine", "screen", "firstFlaw", "replies",
+    if (k == "hasYozume") { if (v != "true" && v != "false") return "bad hasYozume (true or false)"; e.yozume = v == "true"; return ""; }
+    if (k == "rulef") { e.rule = v == "none" || v == "0" ? 0 : v == "tsume" ? 1 : 2; return e.rule < 2 ? "" : "rulef " + v + " is not supported on the GPU"; }
+    if (k == "post") { e.post = v == "None" ? 0 : v == "MinLength" ? 1 : 2; return e.post < 2 ? "" : "bad post (None or MinLength)"; }
+    for (const char* n : {"listMoves", "region", "yozume", "inert", "ufzRoute", "checkLine", "screen", "firstFlaw", "replies",
                           "shortRecapture", "movingBlocks", "surplusTies", "keepTable", "graph"})
         if (k == n) return v == "false" ? "" : k + " is not supported on the GPU";
     for (const char* n : {"moves", "maxlen", "multipv", "regionMax", "checkDepth"}) if (k == n) return k + " is not supported on the GPU";
     return "unknown field " + k;
 }
-struct Item { std::string id; bool json; std::string bad; Fig fig; };
+// What only makes sense together.
+static std::string together(const Fig& f, const Extra& e, bool grouped) {
+    if (!e.yozume) return e.rule == 1 || e.post == 1 ? "rulef tsume and post MinLength need hasYozume on the GPU" : "";
+    if (e.rule == 0 || e.post == 0 || f.pawnMate) return "hasYozume needs rulef tsume and post MinLength, without ufz";
+    return grouped ? "hasYozume cannot be asked in a group" : "";
+}
+struct Item { std::string id; bool json; std::string bad; Fig fig; bool yozume; };
+struct Job;
 static std::string quoted(const std::string& t) {
     std::string r;
     for (char c : t) { if (c == '"' || c == '\\') r += '\\'; r += (unsigned char)c < 32 ? ' ' : c; }
     return r;
 }
-struct Batch { std::vector<Item> items; bool grouped, flush; };   // one group, or a mark to answer everything
+struct Batch { std::vector<Item> items; bool grouped, flush; Job* job = nullptr; int ask = -1; };   // one group, or a mark to answer everything
+// A figure whose other solutions are looked for: its questions go to the card like any others.
+struct Job { Item item; Res root; std::unique_ptr<Yozume> y; unsigned long long nodes = 0; int out = 0; bool told = false; };
 
 // Reads ahead on its own thread, a limited number of groups.
 struct Reader {
-    std::mutex m; std::condition_variable cv; std::deque<Batch> q; bool end = false, quick = false; int pawnMate = 0;
+    std::mutex m; std::condition_variable cv; std::deque<Batch> q; bool end = false, quick = false; int pawnMate = 0; Extra extra;
     void put(Batch&& b) { std::unique_lock<std::mutex> l(m); cv.wait(l, [&] { return q.size() < 200000; }); q.push_back(std::move(b)); cv.notify_all(); }
     void run(FILE* f) {
         static char line[8192];
@@ -228,7 +242,7 @@ struct Reader {
             if (l.empty()) { close(); Batch b; b.grouped = false; b.flush = true; put(std::move(b)); continue; }
             Item x; x.json = l[0] == '{';
             std::string sfen, group;
-            memset(&x.fig, 0, sizeof x.fig); x.fig.pawnMate = pawnMate;
+            memset(&x.fig, 0, sizeof x.fig); x.fig.pawnMate = pawnMate; Extra e = extra;
             if (x.json) {
                 std::vector<std::pair<std::string, std::string>> all;
                 if (!fields(l, all)) x.bad = "bad json";
@@ -236,11 +250,15 @@ struct Reader {
                     if (a.first == "id") { if (a.second[0] == '[') x.bad = "bad id"; else x.id = a.second; }
                     else if (a.first == "group") group = a.second;
                     else if (a.first == "sfen") { if (a.second[0] == '"') sfen = a.second.substr(1, a.second.size() - 2); }
-                    else { const std::string e = option(a.first, a.second, x.fig, quick); if (x.bad.empty()) x.bad = e; }
+                    else { const std::string why = option(a.first, a.second, x.fig, e, quick); if (x.bad.empty()) x.bad = why; }
                 }
                 if (x.bad.empty() && sfen.empty()) x.bad = "no sfen";
+                if (x.bad.empty()) x.bad = together(x.fig, e, !group.empty());
             } else { size_t t = l.find('\t'); if (t == l.npos) t = l.size() - 1; x.id = group = l.substr(0, t); sfen = l.substr(t + 1); }
-            if (x.bad.empty()) if (const char* e = parseSfen(T, sfen.c_str(), x.fig.b, x.fig.turn)) x.bad = e;
+            if (x.bad.empty()) if (const char* why = parseSfen(T, sfen.c_str(), x.fig.b, x.fig.turn)) x.bad = why;
+            x.yozume = e.yozume;
+            if (x.yozume && x.bad.empty() && x.fig.turn != Atk) x.bad = "hasYozume needs the attacker to move";
+            if (x.yozume) group.clear();
             if (group.empty() || group != last || cur.items.size() >= 4096) close();
             if (x.bad.empty() && !cur.items.empty() && cur.items[0].bad.empty() &&
                 (stockSum(x.fig.b) != stockSum(cur.items[0].fig.b) || x.fig.pawnMate != cur.items[0].fig.pawnMate)) close();  // not the same figure
@@ -254,7 +272,7 @@ struct Reader {
 
 int main(int argc, char** argv) {
     std::string in, out; std::vector<u32> rounds = {300, 90000};
-    u32 nodes = 2000000, buckets = 65536, limit = ~0u, ms = 60, wps = 16, one = 0; bool quick = false; Fig common; memset(&common, 0, sizeof common);
+    u32 nodes = 2000000, buckets = 65536, limit = ~0u, ms = 60, wps = 16, one = 0, yNodes = 20000, yMost = 150; Extra extra; bool quick = false; Fig common; memset(&common, 0, sizeof common);
     for (int i = 1; i < argc; ++i) {
         const std::string a = argv[i]; const size_t e = a.find('='); const std::string k = a.substr(0, e), v = e == a.npos ? "" : a.substr(e + 1);
         bool ok = true;
@@ -270,13 +288,17 @@ int main(int argc, char** argv) {
         else if (k == "wps") ok = number(v, WPB, 64, wps);
         else if (k == "slice") ok = number(v, 1, 1000, ms);
         else if (k == "threads") ok = number(v, 1, 1, one);
+        else if (k == "yozume_nodes") ok = number(v, 1, MaxNodes, yNodes);
+        else if (k == "yozume_max") ok = number(v, 1, 1000000, yMost);
         else if (k == "in" && !v.empty()) in = v;
         else if (k == "out" && !v.empty()) out = v;
-        else if (k == "ufz" || k == "rulef" || k == "post") { const std::string e = option(k, v, common, false); if (!e.empty()) { fprintf(stderr, "%s\n", e.c_str()); return 2; } }
+        else if (k == "ufz" || k == "rulef" || k == "post" || k == "hasYozume") { const std::string e = option(k, v, common, extra, false); if (!e.empty()) { fprintf(stderr, "%s\n", e.c_str()); return 2; } }
         else ok = false;
         if (!ok) { fprintf(stderr, "bad argument %s\n", argv[i]); return 2; }
     }
+    { const std::string e = together(common, extra, false); if (!e.empty()) { fprintf(stderr, "%s\n", e.c_str()); return 2; } }
     if (quick) nodes = mn(nodes, QuickProof);
+    yNodes = mn(yNodes, nodes);
     while (!rounds.empty() && rounds.back() >= nodes) rounds.pop_back();
     rounds.push_back(nodes);
     if (rounds.size() > 8) { fprintf(stderr, "too many rounds\n"); return 2; }
@@ -310,14 +332,54 @@ int main(int argc, char** argv) {
     w.cycles = (long long)ms * pr.clockRate;
     w.rounds = (int)rounds.size(); for (int i = 0; i < w.rounds; ++i) w.budget[i] = rounds[i];
 
-    Reader rd; rd.quick = quick; rd.pawnMate = common.pawnMate; std::thread th([&] { rd.run(fi); });
-    struct Live { std::vector<Item> items; u32 first; bool over; };
+    Reader rd; rd.quick = quick; rd.pawnMate = common.pawnMate; rd.extra = extra; std::thread th([&] { rd.run(fi); });
+    struct Live { std::vector<Item> items; u32 first; bool over; Job* job; int ask; };
+    std::deque<Batch> own;             // questions about other solutions, before anything new
+    struct Told { Job* job; int ask, result; };
+    std::vector<Told> told;            // answers to them not looked at yet
+    size_t jobs = 0;                   // figures with hasYozume under way
+    Yozume::Moves moves(T);
+    std::vector<u32> budgets; for (u32 n : {300u, 3000u}) if (n < yNodes) budgets.push_back(n);
+    budgets.push_back(yNodes);
     std::deque<Live> live;             // groups base .. base + live.size() - 1, oldest first
     u32 base = 0, headQ = 0, usedQ = 0, finished = 0, seen = 0;
     bool flushing = false, end = false;
+    static const char* reason[] = {"skipped", "", "", "nodes", "depth", "moves", "inconsistent proof", "open", "nodes"};
+    // The answer to one figure. other: -1 if not asked for other solutions.
+    auto tell = [&](const Item& it, const Res& x, int other, const Job* job) {
+        const int r = x.result;
+        static const char* word[] = {"no", "yes", "open"};
+        if (!it.json) { fprintf(fo, "%s\t%d\t%u\t%d", it.id.c_str(), r, x.nodes, x.depth); if (it.yozume) fprintf(fo, "\t%s", other < 0 ? "-" : word[other]); fprintf(fo, "\n"); return; }
+        fprintf(fo, "{\"id\":%s", it.id.empty() ? "null" : it.id.c_str());
+        if (r == 9) fprintf(fo, ",\"verdict\":\"error\",\"error\":\"%s\"", quoted(it.bad).c_str());
+        else if (r == RMate || r == RNoMate) fprintf(fo, ",\"verdict\":\"%s\",\"state\":\"proven\",\"nodes\":%u", r == RMate ? "mate" : "nomate", x.nodes);
+        else if (r == RContra) fprintf(fo, ",\"verdict\":\"error\",\"error\":\"inconsistent proof\"");
+        else fprintf(fo, ",\"verdict\":\"unknown\",\"reason\":\"%s\",\"nodes\":%u", reason[r], x.nodes);
+        if (other >= 0) fprintf(fo, ",\"hasYozume\":\"%s\",\"hasYozumeNodes\":%llu,\"hasYozumeQuestions\":%d", word[other], job->nodes, job->y->questions);
+        fprintf(fo, ",\"engine\":\"toki-gpu\"}\n");
+    };
+    // Goes on with the figures whose questions were answered. Runs while the card is busy.
+    auto follow = [&] {
+        std::vector<Told> now; now.swap(told);
+        for (const Told& t : now) {
+            Job& j = *t.job;
+            if (t.ask < 0) { j.y.reset(new Yozume(moves, j.item.fig.b, budgets, (int)yMost)); j.y->start(); }
+            else { --j.out; if (!j.told) j.y->answer(t.ask, t.result); }
+            if (!j.told) {
+                for (auto& a : j.y->asks) {
+                    if (j.y->done()) break;
+                    Batch b; b.grouped = b.flush = false; b.job = &j; b.ask = a.id;
+                    Item x; x.json = false; x.yozume = false; memset(&x.fig, 0, sizeof x.fig); x.fig.b = a.b; x.fig.turn = Def; x.fig.nodes = a.nodes;
+                    b.items.push_back(std::move(x)); own.push_back(std::move(b)); ++j.out;
+                }
+                j.y->asks.clear();
+                if (j.y->done()) { j.told = true; tell(j.item, j.root, j.y->state(), &j); ++seen; --jobs; }
+            }
+            if (j.told && !j.out) delete &j;
+        }
+    };
     unsigned long long total = 0, questions = 0, launches = 0, starved = 0;
     std::vector<Res> res(ringQ); std::vector<u8> over(ringG);
-    static const char* reason[] = {"skipped", "", "", "nodes", "depth", "moves", "inconsistent proof", "open", "nodes"};
     const auto t0 = std::chrono::steady_clock::now();
     auto since = [&] { return std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count(); };
     double busyEnd = 0; unsigned long long busyNodes = 0; bool dry = false;
@@ -326,10 +388,17 @@ int main(int argc, char** argv) {
         std::vector<Fig> nf; std::vector<Res> nr; std::vector<Group> ng; const u32 startQ = headQ, startG = base + (u32)live.size();
         {
             std::unique_lock<std::mutex> l(rd.m);
-            if (live.empty() && !flushing) rd.cv.wait(l, [&] { return !rd.q.empty() || rd.end; });
-            while (!flushing && !rd.q.empty() && live.size() < ringG / 2) {
-                Batch& b = rd.q.front();
-                if (b.flush) { flushing = true; rd.q.pop_front(); break; }
+            if (live.empty() && !flushing && own.empty() && told.empty()) rd.cv.wait(l, [&] { return !rd.q.empty() || rd.end; });
+            auto open = [&]() -> std::deque<Batch>* {   // where the next group comes from
+                while (!own.empty() && own.front().job->told) { Job* j = own.front().job; own.pop_front(); if (!--j->out) delete j; }
+                if (!own.empty()) return &own;
+                if (flushing || rd.q.empty() || (rd.q.front().items.size() == 1 && rd.q.front().items[0].yozume && jobs >= (size_t)slots * 4)) return nullptr;
+                return &rd.q;
+            };
+            std::deque<Batch>* from;
+            while (live.size() < ringG / 2 && (from = open())) {
+                Batch& b = from->front();
+                if (b.flush) { flushing = true; from->pop_front(); break; }
                 const u32 n = (u32)b.items.size();
                 if (headQ + n > ringQ) {  // groups lie in one piece: skip the end of the ring
                     if (!ng.empty()) break;
@@ -342,11 +411,13 @@ int main(int argc, char** argv) {
                 Group g; g.first = headQ; g.count = n; g.round = b.grouped ? 0 : (u32)w.rounds - 1; g.pad = 0;
                 for (auto& x : b.items) { nf.push_back(x.fig); Res r; r.result = x.bad.empty() ? 0 : 9; r.nodes = 0; r.depth = 0; nr.push_back(r); }
                 ng.push_back(g); headQ += n; usedQ += n;
-                Live v; v.items = std::move(b.items); v.first = g.first; v.over = false; live.push_back(std::move(v));
-                rd.q.pop_front();
+                Live v; v.items = std::move(b.items); v.first = g.first; v.over = false; v.job = b.job; v.ask = b.ask;
+                if (v.items[0].yozume && v.items[0].bad.empty()) ++jobs;
+                live.push_back(std::move(v));
+                from->pop_front();
             }
-            if (ng.empty() && !rd.q.empty() && !rd.q.front().flush && headQ + rd.q.front().items.size() > ringQ && usedQ <= ringQ / 2) headQ = 0;
-            end = rd.end && rd.q.empty();
+            if (ng.empty() && (from = open()) && !from->front().flush && headQ + from->front().items.size() > ringQ && usedQ <= ringQ / 2) headQ = 0;
+            end = rd.end && rd.q.empty() && !jobs;
             rd.cv.notify_all();
         }
         if (!ng.empty()) {
@@ -360,6 +431,8 @@ int main(int argc, char** argv) {
             }
         }
         if (live.empty()) {
+            if (!told.empty()) { follow(); continue; }
+            if (!own.empty()) continue;
             if (flushing) { fprintf(fo, "\n"); fflush(fo); flushing = false; continue; }
             if (end) break;
             continue;
@@ -369,6 +442,7 @@ int main(int argc, char** argv) {
         else if (kind == Light) kernel<WPB, Light><<<blocks, WPB * 32>>>(w);
         else kernel<WPB, Full><<<blocks, WPB * 32>>>(w);
         CK(cudaGetLastError());
+        follow();
         u32 c[2]; CK(cudaMemcpy(c, dC, 8, cudaMemcpyDeviceToHost));
         ++launches;
         if (end && !dry && c[0] >= w.count) {  // from here on searches run idle
@@ -386,17 +460,16 @@ int main(int argc, char** argv) {
             if (v.over || !over[(base + (u32)g) % ringG]) continue;
             v.over = true;
             for (size_t i = 0; i < v.items.size(); ++i) {
-                const Res& x = res[v.first + i]; const Item& it = v.items[i]; const int r = x.result;
+                const Res& x = res[v.first + i]; Item& it = v.items[i];
                 total += x.nodes; ++questions;
-                if (!it.json) { fprintf(fo, "%s\t%d\t%u\t%d\n", it.id.c_str(), r, x.nodes, x.depth); continue; }
-                fprintf(fo, "{\"id\":%s", it.id.empty() ? "null" : it.id.c_str());
-                if (r == 9) fprintf(fo, ",\"verdict\":\"error\",\"error\":\"%s\"", quoted(it.bad).c_str());
-                else if (r == RMate || r == RNoMate) fprintf(fo, ",\"verdict\":\"%s\",\"state\":\"proven\",\"nodes\":%u", r == RMate ? "mate" : "nomate", x.nodes);
-                else if (r == RContra) fprintf(fo, ",\"verdict\":\"error\",\"error\":\"inconsistent proof\"");
-                else fprintf(fo, ",\"verdict\":\"unknown\",\"reason\":\"%s\",\"nodes\":%u", reason[r], x.nodes);
-                fprintf(fo, ",\"engine\":\"toki-gpu\"}\n");
+                if (v.job) { v.job->nodes += x.nodes; told.push_back({v.job, v.ask, x.result}); continue; }
+                if (it.yozume && it.bad.empty()) {
+                    if (x.result == RMate) { Job* job = new Job; job->item = std::move(it); job->root = x; told.push_back({job, -1, 0}); continue; }
+                    --jobs;
+                }
+                tell(it, x, -1, nullptr);
             }
-            ++seen;
+            if (!v.job && !(v.items[0].yozume && res[v.first].result == RMate)) ++seen;
         }
         fflush(fo);
         while (!live.empty() && live.front().over) { usedQ -= (u32)live.front().items.size(); live.pop_front(); ++base; }
