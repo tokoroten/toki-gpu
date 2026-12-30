@@ -42,7 +42,7 @@ struct Res { int result; u32 nodes; int depth; };
 struct Group { u32 first, count, round, pad; };
 struct Work {
     const Tables* T; const Fig* figs; Res* res; const Group* groups; u8* over;
-    u64* next; u64* done;   // running numbers of groups: a long-lived process passes 2^32
+    unsigned long long* next; unsigned long long* done;   // running numbers of groups: a long-lived process passes 2^32
     Hot* hot; Slow* slow; Bucket* tt; u32* live;
     u64 count; u32 ring, buckets, limit; int quick; long long cycles; int rounds; u32 budget[8];
 };
@@ -360,7 +360,7 @@ int main(int argc, char** argv) {
     fprintf(stderr, "%s: %d searches, %.0f MB of %.0f MB free\n", pr.name, slots, need / 1e6, fr / 1e6);
     if (need + 200000000 > fr) { fprintf(stderr, "not enough memory: lower wps or buckets\n"); return 4; }
     Work w; memset(&w, 0, sizeof w);
-    Tables* dT; Fig* dF; Group* dG; u64* dC;
+    Tables* dT; Fig* dF; Group* dG; unsigned long long* dC;
     CK(cudaMalloc(&dT, sizeof T)); CK(cudaMemcpy(dT, &T, sizeof T, cudaMemcpyHostToDevice));
     CK(cudaMalloc(&dF, (size_t)ringQ * sizeof(Fig))); CK(cudaMalloc(&w.res, (size_t)ringQ * sizeof(Res)));
     CK(cudaMalloc(&dG, ringG * sizeof(Group))); CK(cudaMalloc(&w.over, ringG)); CK(cudaMemset(w.over, 0, ringG));
@@ -494,7 +494,7 @@ int main(int argc, char** argv) {
         else kernel<WPB, Full><<<blocks, WPB * 32>>>(w);
         CK(cudaGetLastError());
         follow();
-        u64 c[2]; CK(cudaMemcpy(c, dC, 16, cudaMemcpyDeviceToHost));
+        unsigned long long c[2]; CK(cudaMemcpy(c, dC, 16, cudaMemcpyDeviceToHost));
         ++launches;
         if (end && !dry && c[0] >= w.count) {  // from here on searches run idle
             dry = true; busyEnd = since(); busyNodes = total;
