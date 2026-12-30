@@ -196,7 +196,7 @@ static bool fields(const std::string& l, std::vector<std::pair<std::string, std:
     }
 }
 // Options of toki-batch. Each one is either obeyed or refused, never ignored: "" if it is obeyed.
-struct Extra { bool yozume = false, length = false; int rule = -1, post = -1; };   // rule 1: tsume, post 1: MinLength
+struct Extra { bool yozume = false, inert = false, screen = false, first = false, length = false; int rule = -1, post = -1; };   // rule 1: tsume, post 1: MinLength
 static std::string option(const std::string& k, std::string v, Fig& f, Extra& e, bool quick) {
     if (v.size() > 1 && v[0] == '"') v = v.substr(1, v.size() - 2);
     if (k == "nodes") {
@@ -209,10 +209,13 @@ static std::string option(const std::string& k, std::string v, Fig& f, Extra& e,
         else return "bad ufz (allow, forbid, true or false)";
         return "";
     }
-    if (k == "hasYozume") { if (v != "true" && v != "false") return "bad hasYozume (true or false)"; e.yozume = v == "true"; return ""; }
+    if (k == "hasYozume" || k == "inert" || k == "screen" || k == "firstFlaw") {
+        if (v != "true" && v != "false") return "bad " + k + " (true or false)";
+        (k == "hasYozume" ? e.yozume : k == "inert" ? e.inert : k == "screen" ? e.screen : e.first) = v == "true"; return "";
+    }
     if (k == "rulef") { e.rule = v == "none" || v == "0" ? 0 : v == "tsume" ? 1 : 2; return e.rule < 2 ? "" : "rulef " + v + " is not supported on the GPU"; }
     if (k == "post") { e.post = v == "None" ? 0 : v == "MinLength" ? 1 : 2; return e.post < 2 ? "" : "bad post (None or MinLength)"; }
-    for (const char* n : {"listMoves", "region", "yozume", "inert", "ufzRoute", "checkLine", "screen", "firstFlaw", "replies",
+    for (const char* n : {"listMoves", "region", "yozume", "ufzRoute", "checkLine", "replies",
                           "shortRecapture", "movingBlocks", "surplusTies", "keepTable", "graph"})
         if (k == n) return v == "false" ? "" : k + " is not supported on the GPU";
     for (const char* n : {"moves", "maxlen", "multipv", "regionMax", "checkDepth"}) if (k == n) return k + " is not supported on the GPU";
@@ -220,18 +223,38 @@ static std::string option(const std::string& k, std::string v, Fig& f, Extra& e,
 }
 // What only makes sense together.
 static std::string together(const Fig& f, Extra& e, bool grouped) {
-    e.length = e.yozume || e.post == 1;
-    if (!e.yozume && !e.length) return e.rule == 1 ? "rulef tsume needs post MinLength on the GPU" : "";
-    if (!e.yozume) return e.rule != 1 ? "post MinLength needs rulef tsume on the GPU" : f.pawnMate ? "post MinLength needs ufz forbid on the GPU" : grouped ? "post MinLength cannot be asked in a group" : "";
-    if (e.rule == 0 || e.post == 0 || f.pawnMate) return "hasYozume needs rulef tsume and post MinLength, without ufz";
-    return grouped ? "hasYozume cannot be asked in a group" : "";
+    if (e.screen) e.yozume = e.inert = e.first = true;
+    const bool flaws = e.yozume || e.inert;
+    e.length = flaws || e.post == 1;
+    if (!e.length) return e.rule == 1 ? "rulef tsume needs post MinLength on the GPU" : "";
+    if (!flaws) return e.rule != 1 ? "post MinLength needs rulef tsume on the GPU" : f.pawnMate ? "post MinLength needs ufz forbid on the GPU" : grouped ? "post MinLength cannot be asked in a group" : "";
+    if (e.rule == 0 || e.post == 0 || f.pawnMate) return "hasYozume, inert and screen need rulef tsume and post MinLength, without ufz";
+    return grouped ? "hasYozume, inert and screen cannot be asked in a group" : "";
 }
-struct Item { std::string id; bool json; std::string bad; Fig fig; bool yozume, other; };   // yozume: more than mate or not, other: hasYozume
+struct Item { std::string id; bool json; std::string bad; Fig fig; bool yozume; Extra e; };   // yozume: more than mate or not
 struct Job;
 static std::string quoted(const std::string& t) {
     std::string r;
     for (char c : t) { if (c == '"' || c == '\\') r += '\\'; r += (unsigned char)c < 32 ? ' ' : c; }
     return r;
+}
+// The men on these squares as toki-batch lists them: the attacker's first, as the diagram is given.
+static std::string men(const Bd& b, B3 at) {
+    static const char* name[] = {"", "P", "L", "N", "S", "G", "B", "R", "K", "+P", "+L", "+N", "+S", "", "+B", "+R"};
+    std::string r;
+    for (int side : {Atk, Def}) for (int y = 0; y < 9; ++y) for (int x = 8; x >= 0; --x) {
+        const int s = 9 * y + x, v = b.cell[s];
+        if (!has(at, s) || v >> 4 != side) continue;
+        r += std::string(r.empty() ? "" : ",") + "{\"square\":\"" + (char)('1' + x) + (char)('a' + y) + "\",\"piece\":\"" + (side == Atk ? "b" : "w") + name[v & 15] + "\"}";
+    }
+    return "[" + r + "]";
+}
+// Session::first_flaw
+static const char* flaw(const Yozume& y) {
+    if (y.amari > 0) return y.amari == Yozume::Main ? "amari" : "finalAmari";
+    if (y.known && y.state() == Yozume::Yes) return "yozume";
+    if (any(y.idle)) return "inert";
+    return !y.known || y.state() == Yozume::Open || !y.idleAsked || any(y.idleOpen) ? "open" : nullptr;
 }
 struct Batch { std::vector<Item> items; bool grouped, flush; Job* job = nullptr; int ask = -1; };   // one group, or a mark to answer everything
 // A figure whose other solutions are looked for: its questions go to the card like any others.
@@ -265,8 +288,14 @@ struct Reader {
                 if (x.bad.empty()) x.bad = together(x.fig, e, !group.empty());
             } else { size_t t = l.find('\t'); if (t == l.npos) t = l.size() - 1; x.id = group = l.substr(0, t); sfen = l.substr(t + 1); }
             if (x.bad.empty()) if (const char* why = parseSfen(T, sfen.c_str(), x.fig.b, x.fig.turn)) x.bad = why;
-            x.yozume = e.length; x.other = e.yozume;
-            if (x.yozume && x.bad.empty() && x.fig.turn != Atk) x.bad = "hasYozume and post MinLength need the attacker to move";
+            x.yozume = e.length; x.e = e;
+            if (e.inert && x.bad.empty()) {   // an idle man goes to the defender, whose hand has to be complete
+                int men = 0;
+                for (int i = 0; i < 81; ++i) men += x.fig.b.cell[i] && (x.fig.b.cell[i] & 15) != King;
+                for (int c = 0; c < 2; ++c) for (int k = Pawn; k <= Rook; ++k) men += (int)hnum(x.fig.b.hand[c], k);
+                if (men != 38) x.bad = "inert and screen need every man in the diagram: " + std::to_string(38 - men) + " missing, mostly from the defender's hand";
+            }
+            if (x.yozume && x.bad.empty() && x.fig.turn != Atk) x.bad = "post MinLength needs the attacker to move on the GPU";
             if (x.yozume) group.clear();
             if (group.empty() || group != last || cur.items.size() >= 4096) close();
             if (x.bad.empty() && !cur.items.empty() && cur.items[0].bad.empty() &&
@@ -301,7 +330,7 @@ int main(int argc, char** argv) {
         else if (k == "yozume_max") ok = number(v, 1, 1000000, yMost);
         else if (k == "in" && !v.empty()) in = v;
         else if (k == "out" && !v.empty()) out = v;
-        else if (k == "ufz" || k == "rulef" || k == "post" || k == "hasYozume") { const std::string e = option(k, v, common, extra, false); if (!e.empty()) { fprintf(stderr, "%s\n", e.c_str()); return 2; } }
+        else if (k == "ufz" || k == "rulef" || k == "post" || k == "hasYozume" || k == "inert" || k == "screen" || k == "firstFlaw") { const std::string e = option(k, v, common, extra, false); if (!e.empty()) { fprintf(stderr, "%s\n", e.c_str()); return 2; } }
         else ok = false;
         if (!ok) { fprintf(stderr, "bad argument %s\n", argv[i]); return 2; }
     }
@@ -361,14 +390,24 @@ int main(int argc, char** argv) {
     auto tell = [&](const Item& it, const Res& x, int other, const Job* job) {
         const int r = x.result;
         static const char* word[] = {"no", "yes", "open"};
-        if (!it.json) { fprintf(fo, "%s\t%d\t%u\t%d", it.id.c_str(), r, x.nodes, x.depth); if (it.yozume) fprintf(fo, "\t%d\t%s", other < 0 ? -1 : job->y->length, other < 0 || !it.other ? "-" : word[other]); fprintf(fo, "\n"); return; }
+        if (!it.json) { fprintf(fo, "%s\t%d\t%u\t%d", it.id.c_str(), r, x.nodes, x.depth); if (it.yozume) fprintf(fo, "\t%d\t%s", other < 0 ? -1 : job->y->length, other < 0 || !it.e.yozume ? "-" : word[other]); fprintf(fo, "\n"); return; }
         fprintf(fo, "{\"id\":%s", it.id.empty() ? "null" : it.id.c_str());
         if (r == 9) fprintf(fo, ",\"verdict\":\"error\",\"error\":\"%s\"", quoted(it.bad).c_str());
         else if (r == RMate || r == RNoMate) fprintf(fo, ",\"verdict\":\"%s\",\"state\":\"proven\",\"nodes\":%u", r == RMate ? "mate" : "nomate", x.nodes);
         else if (r == RContra) fprintf(fo, ",\"verdict\":\"error\",\"error\":\"inconsistent proof\"");
         else fprintf(fo, ",\"verdict\":\"unknown\",\"reason\":\"%s\",\"nodes\":%u", reason[r], x.nodes);
         if (other >= 0 && job->y->length > 0) fprintf(fo, ",\"mateLen\":%d,\"mateLenMinimal\":true", job->y->length);
-        if (other >= 0 && it.other) fprintf(fo, ",\"hasYozume\":\"%s\",\"hasYozumeNodes\":%llu,\"hasYozumeQuestions\":%d", word[other], job->nodes, job->y->questions);
+        if (other >= 0 && (it.e.yozume || it.e.inert)) {
+            const Yozume& y = *job->y; const Bd& b = it.fig.b;
+            static const char* left[] = {"no", "main", "final"};
+            if (it.e.screen) { const char* f = flaw(y); fprintf(fo, f ? ",\"flaw\":\"%s\"" : ",\"flaw\":null", f); }
+            if (y.amari >= 0) fprintf(fo, ",\"amari\":\"%s\"", left[y.amari]);
+            if (it.e.yozume && (y.asked || !y.known)) fprintf(fo, ",\"hasYozume\":\"%s\"", word[other]);
+            else if (it.e.yozume) fprintf(fo, ",\"hasYozumeReason\":\"flawed\"");
+            if (it.e.inert && y.idleAsked) fprintf(fo, ",\"inert\":%s,\"inertUndecided\":%s,\"inertComplete\":%s", men(b, y.idle).c_str(), men(b, y.idleOpen).c_str(), any(y.idleOpen) ? "false" : "true");
+            else if (it.e.inert) fprintf(fo, ",\"inertReason\":\"%s\"", y.known ? "flawed" : "no region");
+            fprintf(fo, ",\"%s\":%llu,\"%s\":%d", it.e.yozume ? "hasYozumeNodes" : "inertNodes", job->nodes, it.e.yozume ? "hasYozumeQuestions" : "inertQuestions", y.questions);
+        }
         fprintf(fo, ",\"engine\":\"toki-gpu\"}\n");
     };
     // Goes on with the figures whose questions were answered. Runs while the card is busy.
@@ -376,13 +415,13 @@ int main(int argc, char** argv) {
         std::vector<Told> now; now.swap(told);
         for (const Told& t : now) {
             Job& j = *t.job;
-            if (t.ask < 0) { j.y.reset(new Yozume(moves, j.item.fig.b, yNodes, budgets, (int)yMost, j.item.other)); }
+            if (t.ask < 0) { const Extra& e = j.item.e; Yozume::Want want; want.yozume = e.yozume; want.inert = e.inert; want.first = e.first; want.region = e.yozume || e.inert; j.y.reset(new Yozume(moves, j.item.fig.b, yNodes, budgets, (int)yMost, want)); }
             else { --j.out; if (!j.told) j.y->answer(t.ask, t.result, t.len); }
             if (!j.told) {
                 for (auto& a : j.y->asks) {
                     if (j.y->done()) break;
                     Batch b; b.grouped = b.flush = false; b.job = &j; b.ask = a.id;
-                    Item x; x.json = false; x.yozume = x.other = false; memset(&x.fig, 0, sizeof x.fig); x.fig.b = a.b; x.fig.turn = a.turn; x.fig.nodes = a.nodes; x.fig.kind = a.kind; x.fig.lo = a.lo; x.fig.hi = a.hi;
+                    Item x; x.json = false; x.yozume = false; memset(&x.fig, 0, sizeof x.fig); x.fig.b = a.b; x.fig.turn = a.turn; x.fig.nodes = a.nodes; x.fig.kind = a.kind; x.fig.lo = a.lo; x.fig.hi = a.hi;
                     b.items.push_back(std::move(x)); own.push_back(std::move(b)); ++j.out;
                 }
                 j.y->asks.clear();

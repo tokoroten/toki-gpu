@@ -5,11 +5,15 @@
 // the main line among them, and at its positions whether a wrong check mates too. It only decides what
 // to ask. The questions are small, independent of each other and go to the card (length.h, search.h).
 // They are looked at in waves, so the outcome does not depend on the order of the answers.
+//
+// The same positions tell whether the attacker keeps a piece. The men which take no part (find_idle in
+// flaws.cpp, src/idle.cpp) mostly follow from them, too, and from more questions of the same kinds.
 #pragma once
 #include "length.h"
 #include <algorithm>
 #include <map>
 #include <memory>
+#include <set>
 #include <string>
 #include <tuple>
 #include <vector>
@@ -32,10 +36,11 @@ struct Yozume {
         }
     };
 
+    struct Want { bool region = false, yozume = false, inert = false, first = false; };   // first: stop at the first flaw
     // lengths: limit of a question about the length. budgets: of a question whether a wrong check mates,
-    // one round after the other. most: questions for one figure. other: look for other solutions, too.
-    Yozume(Moves& m, const Bd& root, u32 lengths, std::vector<u32> budgets, int most, bool other)
-        : M(m), lengths(lengths), budgets(std::move(budgets)), most(most), other(other) {
+    // one round after the other. most: questions for one figure, and as many again for the idle men.
+    Yozume(Moves& m, const Bd& root, u32 lengths, std::vector<u32> budgets, int most, Want want)
+        : M(m), lengths(lengths), budgets(std::move(budgets)), most(most), want(want) {
         phase = Root; ask(KLength, root, Atk, 1, MaxLen, lengths); this->root = root;
     }
     std::vector<Ask> asks;    // to be answered; the caller takes them away
@@ -43,43 +48,52 @@ struct Yozume {
     int length = -1;          // plies of the shortest mate, -1 if not known
     bool done() const { return over; }
     int state() const { return result; }
+    bool known = false;                              // the positions of the shortest mates
+    enum { Clean = 0, Main = 1, Final = 2 };         // a piece is left in the main line, or by another last check
+    int amari = -1;                                  // -1 if not known
+    bool asked = false, idleAsked = false;           // whether other solutions and idle men were looked for
+    B3 idle = zero3(), idleOpen = zero3();           // squares: men proved idle, not decided
 
     // result: RMate, RNoMate or anything else for undecided. len: the length found.
     void answer(int id, int r, int len) {
-        got[id] = r == RMate ? 1 : r == RNoMate ? 0 : 2;
+        got[id] = r == RMate ? 1 : r == RNoMate ? 0 : 2; plies[id] = len;
         if (phase == Root) length = r == RMate ? len : -1;
         if (--waiting) return;
-        if (questions > most) { finish(Open); return; }
+        if (questions - before > most) { if (phase < Marks) finish(Open); else whole = narrow = false; }
         step();
     }
 
 private:
-    enum Phase { Root, Walk, Blocks, Wrong };
+    enum Phase { Root, Walk, Blocks, Wrong, Marks, Checks, Solve, Replies, Close, Prevent };
     struct Edge { u32 move; int to; };
     struct Node { Bd b; int side, plies; bool amari = false, clean = false, main = false; std::vector<Edge> edges; std::vector<u32> moves; std::vector<int> asked; };
     struct Item { int node; u32 move; Bd b; int id; };
 
-    Moves& M; u32 lengths; std::vector<u32> budgets; int most; bool other;
+    Moves& M; u32 lengths; std::vector<u32> budgets; int most; Want want;
     Bd root; Phase phase; bool over = false; int result = Open, waiting = 0;
-    std::vector<signed char> got;
+    std::vector<signed char> got; std::vector<int> plies; int before = 0;
     std::vector<Node> node; size_t from = 0, to = 0;      // the nodes of this wave
-    std::map<std::tuple<u64, u32, u32, int>, int> known;
+    std::map<std::tuple<u64, u32, u32, int>, int> places;
     std::vector<Item> left; size_t round = 0; bool drops = false;
 
-    void finish(int s) { result = s; over = true; asks.clear(); }
+    // The question of other solutions is settled. With nothing else to look for that is all.
+    void finish(int s) {
+        result = s; asks.clear();
+        if (known && want.inert && !(want.first && s == Yes)) { phase = Marks; before = questions; } else over = true;
+    }
     Bd after(Bd b, int side, u32 m) const { play(M.T, b, side, m); return b; }
     int ask(int kind, const Bd& b, int turn, int lo, int hi, u32 nodes) {
         const int id = (int)got.size();
-        got.push_back(2); ++waiting; ++questions;
+        got.push_back(2); plies.push_back(0); ++waiting; ++questions;
         asks.push_back({id, kind, turn, lo, hi, b, nodes});
         return id;
     }
     int enter(const Bd& b, int side, int plies) {
         const auto key = std::make_tuple(side == Atk ? b.key : b.key ^ SideKey, b.hand[Atk], b.hand[Def], plies);
-        const auto it = known.find(key);
-        if (it != known.end()) return it->second;
+        const auto it = places.find(key);
+        if (it != places.end()) return it->second;
         const int n = (int)node.size();
-        known[key] = n; node.emplace_back(); node[n].b = b; node[n].side = side; node[n].plies = plies;
+        places[key] = n; node.emplace_back(); node[n].b = b; node[n].side = side; node[n].plies = plies;
         return n;
     }
 
@@ -88,15 +102,16 @@ private:
         while (!over && !waiting) {
             if (phase == Root) {
                 if (length < 0) { finish(Open); return; }
-                if (!other) { finish(No); return; }
+                if (!want.region) { finish(No); return; }
                 enter(root, Atk, length); from = 0; to = 1;
                 open(); phase = Walk;
             } else if (phase == Walk) { if (!settle()) return; phase = Blocks; }
             else if (phase == Blocks) {
                 if (!close()) return;
                 from = to; to = node.size();
-                if (from == to) { judge(); phase = Wrong; } else { open(); phase = Walk; }
-            } else rest();
+                if (from == to) judge(); else { open(); phase = Walk; }
+            } else if (phase == Wrong) rest();
+            else idleMen();
         }
     }
     // One side of each equality is known from the length of the node: which checks keep it, and which
@@ -171,6 +186,14 @@ private:
         }
         node[0].main = true;
         for (size_t i = 0; i < node.size(); ++i) if (node[i].main) for (const Edge& x : node[i].edges) if (candidate(node[i], x)) node[x.to].main = true;
+        known = true;
+        amari = node[0].clean ? Clean : Main;
+        if (!amari && node[0].plies >= 3) for (const Node& n : node) if (n.main && n.side == Atk && n.plies == 1 && n.edges.size() > 1)
+            for (const Edge& x : n.edges) if (node[x.to].b.hand[Atk]) amari = Final;
+        if (want.first && amari) { over = true; return; }
+        phase = Wrong;
+        if (!want.yozume) { finish(Open); return; }
+        asked = true;
         // First what is known already.
         for (const Node& n : node) if (counts(n) && n.edges.size() > 1) {
             const int t = tie(n);
@@ -230,5 +253,183 @@ private:
             std::sort(r[i].begin(), r[i].end());
         }
         return !r[0].empty() && r[0] == r[1] ? Excused : Flaw;
+    }
+
+    // ---- src/idle.cpp. A man takes part if in the solution (a) it moves, captures or is captured, (b) it
+    // guards the king's square or one next to it, or belongs to the defender and stands there, (c) it is
+    // all that keeps a line piece from such a square, (d) a reply by which a wrong check fails moves or
+    // captures it, or (e) without it a check that is illegal now gives a mate.
+    // A man that has not moved still stands where it began, so squares are enough.
+    struct Place { Bd b; int side, left; std::vector<u32> moves; std::vector<int> ids; };
+    struct Reply { Bd b; int limit, id; B3 men; };                    // (d)
+    struct Removal { Bd b; int man, limit, id, state; };              // (e). state: 0 new, 1 mate at all?, 2 in time?, 3 done
+    B3 still = zero3();
+    bool whole = true, narrow = true, solved = false;                 // whole: nothing undecided, narrow: few questions so far
+    std::vector<Place> place; size_t lo = 0, hi = 0;
+    std::set<std::tuple<u64, u32, u32, int>> visited;
+    std::vector<Reply> reply; std::vector<Removal> removal; std::vector<size_t> now; size_t at = 0, batch = 8;
+    static bool isKing(const Bd& b, int s) { return (b.cell[s] & 15) == King; }
+    void use(int s) { still = andn(still, sqb(s)); }
+    void moved(u32 m) { if (!mDrop(m)) use(mFrom(m)); use(mTo(m)); }
+    bool between(int a, int b, int s) const {
+        const int d = M.T.dirOf[a][b];
+        return d != 8 && a != b && a != s && s != b && M.T.dirOf[a][s] == d && M.T.dirOf[s][b] == d;
+    }
+    void see(const Bd& b) {
+        const Tables& T = M.T;
+        const B3 zone = T.step[0][4][b.king] | sqb(b.king);
+        still = andn(still, b.side[Def] & zone);
+        for (B3 z = zone; any(z);) { const int t = pop(z); still = andn(still, attackers(T, Now(b), t, Atk, b.occ) | attackers(T, Now(b), t, Def, b.occ)); }
+        for (B3 men = b.side[Atk]; any(men);) {
+            const int f = pop(men);
+            for (B3 to = attacksFrom(T, Atk, b.cell[f] & 15, f, zero3()) & zone; any(to);) {
+                const int t = pop(to), d = T.dirOf[f][t];
+                if (d == 8) continue;
+                int only = -1, n = 0;
+                for (int s = f + dstep(d); s != t; s += dstep(d)) if (has(b.occ, s)) { only = s; ++n; }
+                if (n == 1) use(only);
+            }
+        }
+    }
+    // The checks not in 'fine' are wrong. Which replies to them need a man that is idle so far?
+    std::set<std::tuple<u64, u32, u32, int, u32, u32, u32>> replied;
+    void wrongChecks(const Bd& b, int plies, const std::vector<u32>& checks, const std::vector<u32>& fine) {
+        for (u32 m : checks) {
+            if (std::find(fine.begin(), fine.end(), m) != fine.end()) continue;
+            const Bd c = after(b, Atk, m);
+            for (u32 r : M.list(c, Def)) {
+                if (mDrop(r)) break;
+                B3 men = sqb(mFrom(r));
+                if (mCap(r)) { if (mTo(r) != mTo(m)) men = men | sqb(mTo(r)); else if (!mDrop(m)) men = men | sqb(mFrom(m)); }
+                men = men & still;
+                if (!any(men)) continue;
+                if (plies < 3) { still = andn(still, men); continue; }
+                const Bd a = after(c, Def, r);
+                if (replied.emplace(std::make_tuple(a.key, a.hand[Atk], a.hand[Def], plies, men.a, men.b, men.c)).second) reply.push_back({a, plies - 2, -1, men});
+            }
+        }
+    }
+    void visit(const Bd& b, int side, int plies) {
+        if (!visited.emplace(std::make_tuple(side == Atk ? b.key : b.key ^ SideKey, b.hand[Atk], b.hand[Def], plies)).second) return;
+        place.push_back({b, side, plies, {}, {}});
+        see(b);
+    }
+    std::vector<u32> correct(const Place& p) const {   // or not known
+        std::vector<u32> v;
+        for (size_t k = 0; k < p.moves.size(); ++k) if (p.ids[k] == -2 || (p.ids[k] >= 0 && got[p.ids[k]] != 0)) v.push_back(p.moves[k]);
+        return v;
+    }
+    void endIdle() { over = true; asks.clear(); if (any(still)) { if (whole) idle = still; else idleOpen = still; } }
+
+    void idleMen() {
+        if (phase == Marks) {
+            idleAsked = true; still = root.occ;
+            for (int s = 0; s < 81; ++s) if (has(root.occ, s) && isKing(root, s)) use(s);
+            for (const Node& n : node) { see(n.b); for (const Edge& x : n.edges) moved(x.move); }
+            if (any(still)) for (const Node& n : node) if (n.side == Atk) {
+                std::vector<u32> fine; for (const Edge& x : n.edges) fine.push_back(x.move);
+                wrongChecks(n.b, n.plies, n.moves, fine);
+            }
+            phase = Checks;
+        } else if (phase == Checks) {
+            for (size_t i : now) { const Reply& r = reply[i]; if (!got[r.id]) still = andn(still, r.men); else if (got[r.id] == 2) whole = false; }
+            now.clear();
+            // A few at a time: the first ones settle most men.
+            for (; at < reply.size() && now.size() < batch && narrow; ++at) if (any(reply[at].men & still)) {
+                reply[at].id = ask(KLength, reply[at].b, Atk, reply[at].limit, reply[at].limit, lengths); now.push_back(at);
+            }
+            batch *= 2;
+            if (!now.empty()) return;
+            if (!narrow) { if (at < reply.size() || !solved) whole = false; endIdle(); return; }
+            if (any(still) && !solved) { visit(root, Atk, length); lo = 0; hi = 1; phase = Solve; }
+            else if (any(still)) { remove(); phase = Prevent; }
+        } else if (phase == Solve) {      // every check that mates in time and every reply that is not futile
+            for (size_t i = lo; i < hi; ++i) {
+                if (!place[i].left) continue;
+                Place& p = place[i];
+                p.moves = M.list(p.b, p.side); p.ids.assign(p.moves.size(), -1);
+                std::vector<std::pair<int, int>> squares;
+                for (size_t k = 0; k < p.moves.size(); ++k) {
+                    if (p.side == Atk) {
+                        const Bd c = after(p.b, Atk, p.moves[k]); const std::vector<u32> r = M.list(c, Def);
+                        if (r.empty()) p.ids[k] = -2;
+                        else if (p.left > 1 || mDrop(r[0])) p.ids[k] = ask(KLength, c, Def, p.left - 1, p.left - 1, lengths);
+                    } else if (!mDrop(p.moves[k])) p.ids[k] = -2;
+                    else {
+                        int q = -1; const int t = mTo(p.moves[k]);
+                        for (auto& x : squares) if (x.first == t) q = x.second;
+                        if (q < 0) squares.push_back({t, q = ask(KUseless, p.b, Def, t, p.left, lengths)});
+                        p.ids[k] = q;
+                    }
+                }
+            }
+            phase = Replies;
+        } else if (phase == Replies) {
+            for (size_t i = lo; i < hi; ++i) for (size_t k = 0; k < place[i].moves.size(); ++k) {
+                const int side = place[i].side, limit = place[i].left, id = place[i].ids[k]; const u32 m = place[i].moves[k];
+                const Bd b = place[i].b;
+                if (id >= 0 && got[id] == 2) { whole = false; if (side == Def) place[i].ids[k] = -1; continue; }
+                const bool in = id == -2 || (id >= 0 && got[id] == (side == Atk));
+                if (!in) { if (side == Def) place[i].ids[k] = -1; continue; }
+                moved(m);
+                if (side == Atk) visit(after(b, side, m), Def, limit - 1);
+                else place[i].ids[k] = narrow ? ask(KLength, after(b, side, m), Atk, 1, limit - 1, lengths) : -1;
+            }
+            phase = Close;
+        } else if (phase == Close) {
+            for (size_t i = lo; i < hi; ++i) if (place[i].side == Def) for (size_t k = 0; k < place[i].moves.size(); ++k) {
+                const int id = place[i].ids[k]; const Bd b = place[i].b; const u32 m = place[i].moves[k];
+                if (id < 0) continue;
+                if (got[id] == 1) visit(after(b, Def, m), Atk, plies[id]); else whole = false;
+            }
+            lo = hi; hi = place.size();
+            if (lo < hi && any(still) && narrow) phase = Solve;
+            else {
+                if (lo < hi && !narrow) whole = false;
+                solved = true; batch = 8;
+                if (any(still)) for (const Place& p : place) if (p.side == Atk && !p.moves.empty()) wrongChecks(p.b, p.left, p.moves, correct(p));
+                phase = Checks;
+            }
+        } else {                            // Prevent
+            for (size_t i : now) {
+                Removal& r = removal[i];
+                if (got[r.id] == 0) r.state = 3;
+                else if (got[r.id] == 2) { r.state = 3; idleOpen = idleOpen | sqb(r.man); }
+                else if (r.state == 2) { r.state = 3; use(r.man); }
+            }
+            const std::vector<size_t> last = std::move(now); now.clear();
+            for (size_t i : last) { Removal& r = removal[i]; if (r.state == 1 && has(still, r.man)) { r.state = 2; r.id = ask(KLength, r.b, Def, r.limit, r.limit, lengths); now.push_back(i); } }
+            for (; at < removal.size() && now.size() < batch && narrow; ++at) if (has(still, removal[at].man)) {
+                removal[at].state = 1; removal[at].id = ask(KProve, removal[at].b, Def, 0, 0, lengths); now.push_back(at);
+            }
+            batch *= 2;
+            if (!now.empty()) return;
+            if (at < removal.size()) whole = false;
+            const B3 doubt = whole ? idleOpen & still : still;
+            idleOpen = doubt; idle = andn(still, doubt); over = true; asks.clear();
+            return;
+        }
+        if (!waiting && !any(still)) endIdle();
+    }
+    // (e): the man goes to the defender's hand.
+    void remove() {
+        at = 0; batch = 8;
+        std::set<std::tuple<u64, u32, u32, int, int>> seen;
+        const int cap = std::max(45, length);
+        for (const Place& p : place) if (p.side == Atk && !p.moves.empty())
+            for (B3 men = still; any(men);) {
+                const int sq = pop(men), v = p.b.cell[sq], side = v >> 4;
+                Bd w = p.b;
+                toggle(M.T, w, side, v & 15, sq); w.cell[sq] = 0; w.hand[Def] += hunit(raw(v & 15));
+                if (any(attackers(M.T, Now(w), w.king, Atk, w.occ))) continue;
+                for (u32 m : M.list(w, Atk)) {
+                    bool same = false; for (u32 x : p.moves) same |= (x & 32767) == (m & 32767);
+                    if (same) continue;
+                    const bool illegal = mTo(m) == sq ? mDrop(m) || side == Atk : mDrop(m) ? mBefore(m) == Pawn : between(mFrom(m), mTo(m), sq);
+                    if (!illegal) continue;
+                    const Bd c = after(w, Atk, m); const int limit = cap - (length - p.left) - 1;
+                    if (seen.emplace(std::make_tuple(c.key, c.hand[Atk], c.hand[Def], limit, sq)).second) removal.push_back({c, sq, limit, -1, 0});
+                }
+            }
     }
 };

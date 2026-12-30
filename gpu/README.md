@@ -1,6 +1,6 @@
 # toki-gpu
 
-`toki-gpu` は「攻方は玉を詰ませられるか」を、多数の図について GPU だけで答えるプログラムです。最短手数と余詰の有無も調べられます。CPU の Toki を呼ばず、やり取りもしません。
+`toki-gpu` は「攻方は玉を詰ませられるか」を、多数の図について GPU だけで答えるプログラムです。最短手数、駒余り、余詰の有無、関与しない駒も調べられます。CPU の Toki を呼ばず、やり取りもしません。
 
 探索は Toki 99421a3 の df-pn を移したものです（`Session::prove` が手数の条件のない問いで行う 3 段: Direct、Tactical、Main）。指し手の順、証明数、置換表、千日手に依存する不詰の扱いも Toki に合わせてあり、詰み・不詰だけでなくノード数まで Toki と一致します（下の制限で未決になる図を除く）。
 
@@ -58,15 +58,17 @@ CPU 28 スレッドと GPU を同時に動かすと、1 行目の問いで CPU 6
 
 ## できること・できないこと
 
-答えるのは、詰むか（詰み・不詰・未決）、無駄合を除いた最短手数、余詰があるか（あり・なし・未決）です。手順は出さないので、作意の手順や駒余りなどが要るときは CPU 版 `toki-batch` を続けて使います。
+答えるのは、詰むか（詰み・不詰・未決）、無駄合を除いた最短手数と、傷があるか（駒余り、余詰、関与しない駒）です。手順は出さないので、作意の手順や余詰の一覧などが要るときは CPU 版 `toki-batch` を続けて使います。
 
 | 調べること | GPU 版 | CPU 版 `toki-batch` |
 | --- | --- | --- |
 | 詰み・不詰 | できる | できる |
-| 最短手数（`rulef=tsume`、`post=MinLength`） | できる（[下](#最短手数と余詰)） | できる |
-| 余詰があるか（`hasYozume`） | あり・なし・未決で答える（[下](#最短手数と余詰)） | できる |
+| 最短手数（`rulef=tsume`、`post=MinLength`） | できる（[下](#最短手数と傷)） | できる |
+| 余詰があるか（`hasYozume`） | あり・なし・未決で答える（[下](#最短手数と傷)） | できる |
+| 駒余り、関与しない駒（`inert`） | できる（同じく下） | できる |
+| 最初の傷（`screen`） | できる（同じく下） | できる |
 | 余詰の一覧（`yozume`） | できない | できる |
-| 手順、駒余り | できない | できる |
+| 手順 | できない | できる |
 | 無駄合をほかの規則で数えた手数 | できない | できる（`rulef`） |
 | 打歩詰の打開の検出 | できない | できる（`ufzRoute`） |
 
@@ -118,9 +120,9 @@ toki-gpu nodes=2000000 in=questions.jsonl out=answers.jsonl
 | `rounds` | 300,90000 | 組の問い（下）で、`nodes` の前に順に試す上限 |
 | `group_nodes` | なし | 1 組が使ってよいノード数の合計。超えた組は残りを `skipped` にして終える |
 | `rulef`、`post` | none、None | `rulef=tsume post=MinLength` なら、全部の問いで最短手数も調べる（下） |
-| `hasYozume` | false | `true` なら、さらに余詰も調べる（下） |
-| `yozume_nodes` | 20000 | 手数や余詰を調べる 1 問のノード数の上限（`nodes` を超えない） |
-| `yozume_max` | 20000 | 余詰のために 1 図から作る問いの数の上限 |
+| `hasYozume`、`inert`、`screen`、`firstFlaw` | false | `true` なら、さらに傷も調べる（下） |
+| `yozume_nodes` | 20000 | 手数や傷を調べる 1 問のノード数の上限（`nodes` を超えない） |
+| `yozume_max` | 20000 | 傷のために 1 図から作る問いの数の上限。関与しない駒には、別に同じ数まで使う |
 | `quick` | 0 | 1 なら Toki の最初の段（最大 16,384 ノード）だけを行う |
 | `slice` | 60 | GPU を 1 回に占有する時間の目安（ミリ秒） |
 
@@ -132,9 +134,9 @@ toki-gpu nodes=2000000 in=questions.jsonl out=answers.jsonl
 | --- | --- |
 | `hash`、`nodes`、`in`、`out`（引数） | 使える。`hash` は 1 探索あたりの大きさ。`threads` は `toki-batch` と同じく 1 だけ |
 | `id`、`sfen`、`nodes`、`ufz`（問いごとの項目） | 使える。`nodes` は 1 以上 2^28 未満で、書いた問いだけに効く |
-| `hasYozume`（起動の引数にも書ける） | 使える。証拠の手順（`yozumeWitness`、`yozumeOpen`、`yozumeDrops`）は返さない |
-| `rulef`、`post` | `none` と `None`（書かなくても同じ）か、`tsume` と `MinLength` の組。後の組なら最短手数も答える。`hasYozume` には後の組が要る |
-| `yozume`、`inert`、`screen`、`firstFlaw`、`ufzRoute`、`graph`、`region`、`replies`、`listMoves`、`checkLine`、`shortRecapture`、`movingBlocks`、`surplusTies`、`keepTable` | `false` だけ |
+| `hasYozume`、`inert`、`screen`、`firstFlaw`（起動の引数にも書ける） | 使える。証拠の手順（`yozumeWitness`、`yozumeOpen`、`yozumeDrops`）は返さない |
+| `rulef`、`post` | `none` と `None`（書かなくても同じ）か、`tsume` と `MinLength` の組。後の組なら最短手数も答える。`hasYozume`、`inert`、`screen` には後の組が要る |
+| `yozume`、`ufzRoute`、`graph`、`region`、`replies`、`listMoves`、`checkLine`、`shortRecapture`、`movingBlocks`、`surplusTies`、`keepTable` | `false` だけ |
 | `moves`、`maxlen`、`multipv`、`checkDepth`、`regionMax` | 使えない |
 
 使えない項目や知らない項目のある問いには `error` を返し、ほかの問いは続けます。起動の引数なら、始めずに終わります。
@@ -162,31 +164,40 @@ GPU のメモリは、おおよそ `SM の数 × wps ×（buckets × 64 バイ�
 - `nodes` を大きくするときは、メモリの許す範囲で `buckets` も増やすと、同じ所を読み直す無駄が減ります。足りなくても間違った答えにはなりませんが、ノード数が増え、上限に届きやすくなります。
 - 軽い図が大半なら、まず小さい `nodes` で全部を流し、残った図だけを大きい `nodes` でまとめて流すと、終わりぎわの空きが減ります。
 
-### 最短手数と余詰
+### 最短手数と傷
 
-`"rulef":"tsume","post":"MinLength"` を付けると、詰む図について、無駄合を除いた最短手数を `mateLen` に返します。`"hasYozume":true` も付けると、余詰があるかも答えます。どれも GPU だけで調べ、手順を渡す必要はありません。
+`"rulef":"tsume","post":"MinLength"` を付けると、詰む図について、無駄合を除いた最短手数を `mateLen` に返します。さらに次の項目を付けると、作品としての傷も答えます。どれも GPU だけで調べ、手順を渡す必要はありません。
 
-```
-{"id":1,"sfen":"4k4/9/4P4/9/9/9/9/9/9 b G 1","rulef":"tsume","post":"MinLength","hasYozume":true}
-```
-
-```
-{"id":1,"verdict":"mate","state":"proven","nodes":1,"mateLen":1,"mateLenMinimal":true,"hasYozume":"no","hasYozumeNodes":1,"hasYozumeQuestions":1,"engine":"toki-gpu"}
-```
-
-| `hasYozume` | 意味 |
+| 項目 | 調べること |
 | --- | --- |
-| `yes` | 余詰がある。確定 |
-| `no` | 余詰はない。確定 |
-| `open` | 上限までに決まらなかったか、違いが飛び道具の打ち場所だけで判断が要る。`toki-batch` に回す |
+| `"hasYozume":true` | 余詰があるか |
+| `"inert":true` | 詰みに関与しない盤上の駒。盤と両方の持駒を合わせて、玉のほかに 38 枚そろった図だけを受け付ける |
+| `"screen":true` | 両方。ただし傷が 1 つ決まったら、残りは調べない |
+| `"firstFlaw":true` | `hasYozume` や `inert` を、傷が 1 つ決まったところで止める |
 
-`mateLen` が付くのは、最短と証明できたときだけです。付かなければ、手数の探索が上限に達しています。
+```
+{"id":1,"sfen":"4k4/9/4P4/9/9/9/9/9/8P b G2r2b3g4s4n4l16p 1","rulef":"tsume","post":"MinLength","screen":true}
+```
 
-進め方は `toki-batch` と同じです。最短手数を求め、最短の手順が通る局面をすべてたどり、そこで作意以外の王手でも詰むかを調べます。GPU に移したのは、手数に上限をつけた詰みの探索と、無駄合かどうかの判定です。長手数の図のために Toki が持つ近道（手順の先読みや再利用）は移していないので、長い図では Toki より多くのノードを使います。
+```
+{"id":1,"verdict":"mate","state":"proven","nodes":1,"mateLen":1,"mateLenMinimal":true,"flaw":"inert","amari":"no","hasYozume":"no","inert":[{"square":"1i","piece":"bP"}],"inertUndecided":[],"inertComplete":true,"hasYozumeNodes":1,"hasYozumeQuestions":1,"engine":"toki-gpu"}
+```
 
-詰将棋とその失敗作 36,000 図での結果です（RTX 4090 と Ryzen 9 5950X の 32 スレッド、同じ箱、`hash=4`、1 図の `nodes` は 200,000）。
+| 答え | 意味 |
+| --- | --- |
+| `mateLen` | 最短手数。最短と証明できたときだけ付く |
+| `flaw` | `screen` のとき、最初の傷。`amari`（主線で駒が余る）、`finalAmari`（最終手の別手で駒が余る）、`yozume`、`inert`、`open`（決まらない物がある）、`null`（傷なし） |
+| `amari` | 駒余り。`no`、`main`（主線）、`final`（最終手の別手）。傷を何か調べたときに付き、手数や主線が決まらなければ付かない |
+| `hasYozume` | `yes`、`no`、`open`。`open` は、上限までに決まらなかったか、違いが飛び道具の打ち場所だけで判断が要る。`toki-batch` に回す |
+| `inert` | 関与しないと証明できた駒 |
+| `inertUndecided`、`inertComplete` | 決まらなかった駒と、それが 1 枚もないか。関与しない駒が「ない」と言えるのは、`inertComplete` が `true` で `inert` が空のとき |
+| `hasYozumeReason`、`inertReason` | 調べなかった理由。`flawed`（先に傷が決まった）、`no region`（手数か主線が決まらない） |
 
-**最短手数**（`rulef=tsume post=MinLength`。食い違いはどの設定でも 0）
+進め方は `toki-batch` と同じです。最短手数を求め、最短の手順が通る局面をすべてたどります。駒余りはその局面の持駒だけで決まり、余詰は、そこで作意以外の王手でも詰むかを調べます。関与しない駒の基準も `toki-batch` と同じ（[src/tsume/README.md](../src/tsume/README.md) の「関与しない駒」）で、多くの駒は通る局面を見るだけで決まり、残った駒だけを追加の問いで調べます。GPU に移したのは、手数に上限をつけた詰みの探索と、無駄合かどうかの判定です。長手数の図のために Toki が持つ近道（手順の先読みや再利用）は移していないので、長い図では Toki より多くのノードを使います。
+
+詰将棋とその失敗作 36,000 図での結果です。`hash=4`、1 図の `nodes` は 200,000。
+
+**最短手数**（`rulef=tsume post=MinLength`。RTX 4090 と Ryzen 9 5950X の 32 スレッド、同じ箱。食い違いはどの設定でも 0）
 
 | 設定 | 手数が決まった割合 | 図/秒 | CPU 比 | CPU で残りも解く（図/秒） |
 | --- | ---: | ---: | ---: | ---: |
@@ -195,7 +206,7 @@ GPU のメモリは、おおよそ `SM の数 × wps ×（buckets × 64 バイ�
 | GPU、`yozume_nodes=100000` | 95 % | 5,490 | 3.7 倍 | 2,780 |
 | GPU、`yozume_nodes=200000` | 97 % | 4,660 | **3.2 倍** | 2,790 |
 
-**余詰の有無**（`hasYozume` も付けたとき。逆の答えはどの設定でも 0）
+**余詰の有無**（`hasYozume` も付けたとき。上と同じ箱。逆の答えはどの設定でも 0）
 
 | 設定 | 余詰ありを当てた割合 | なしを当てた割合 | 図/秒 | CPU 比 | CPU で残りも解く（図/秒） |
 | --- | ---: | ---: | ---: | ---: | ---: |
@@ -204,6 +215,21 @@ GPU のメモリは、おおよそ `SM の数 × wps ×（buckets × 64 バイ�
 | GPU、`yozume_nodes=5000` | 68 % | 64 % | 4,010 | 6.7 倍 | 740 |
 | GPU、`yozume_nodes=20000`（既定） | 81 % | 80 % | 2,080 | **3.5 倍** | 700 |
 | GPU、`yozume_nodes=50000` | 88 % | 88 % | 1,110 | 1.9 倍 | 570 |
+
+**傷の検査**（`screen` は最初の傷まで、`hasYozume` と `inert` は全部。RTX 4090 と、EPYC 7B13（64 コアのうち CPU 約 31 個分の割り当て）。逆の答えはどの設定でも 0）
+
+| 設定 | 決まった割合 | 図/秒 | CPU 比 | CPU で残りも解く（図/秒） |
+| --- | ---: | ---: | ---: | ---: |
+| `toki-batch`、32 並列、`screen` | （基準） | 1,410 | 1 | |
+| GPU、`screen`、`yozume_nodes=2000` | 57 % | 4,880 | 3.5 倍 | 1,190 |
+| GPU、`screen`、`yozume_nodes=5000` | 67 % | 3,860 | 2.7 倍 | 1,160 |
+| GPU、`screen`、`yozume_nodes=20000`（既定） | 80 % | 1,930 | **1.4 倍** | 910 |
+| `toki-batch`、32 並列、`hasYozume` と `inert` | （基準） | 1,250 | 1 | |
+| GPU、`hasYozume` と `inert`、`yozume_nodes=20000`（既定） | 79 % | 1,760 | **1.4 倍** | 800 |
+
+この箱の CPU は、上の 2 つの表の 5950X の約 2 倍の速さです。`hasYozume` に `inert` を足しても、GPU の時間は 1〜2 割しか増えません。
+
+**速い CPU があるときは、全図を GPU に通してから残りを CPU に渡すと、CPU だけより遅くなります。** GPU と CPU を同時に動かし、CPU にも初めから別の図を渡してください。
 
 GPU で答えの出ない図は重い図なので、図の数の割に CPU の時間がかかります。「CPU で残りも解く」は、残った図を `toki-batch` の 32 スレッドで解き終えるまでの時間を足した速さです。先に全図を GPU に通し、その後で残りを CPU に渡したものとして計算しています。
 
@@ -258,7 +284,9 @@ CPU を全スレッド埋めると、GPU に図を渡す側も遅くなります
 | `ufz=allow`、詰将棋と不詰の図 | 120,000 | 16,384 | 0 | 0 |
 | `ufz=allow`、乱数で作った図 | 40,000 | 200,000 | 0 | 0 |
 | 最短手数（手数の食い違い） | 36,000 | 200,000 | 0 | 上の表 |
-| `hasYozume`（あり・なしの食い違い） | 36,000 | 50,000 | 0 | 上の表 |
+| `hasYozume`（あり・なしの食い違い） | 36,000 | 100,000 | 0 | 上の表 |
+| 駒余り | 36,000 | 100,000 | 0 | 上の表 |
+| 関与しない駒（どの駒かまで） | 36,000 | 100,000 | 0 | 上の表 |
 | `ufz=allow`、余詰を探すときの問い | 39,010 | 300 → 90,000 | 0 | 0 |
 
 差が出たのは同じ 1 図で、探索が 512 手より深くなり、GPU 版だけが途中で未決にしました（理由は `depth`）。乱数の図のうち 25,934 は、二歩や王手の向きなどで両方が受け付けなかったものです。
