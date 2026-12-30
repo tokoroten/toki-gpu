@@ -5,6 +5,8 @@
 // the main line among them, and at its positions whether a wrong check mates too. It only decides what
 // to ask. The questions are small, independent of each other and go to the card (length.h, search.h).
 // They are looked at in waves, so the outcome does not depend on the order of the answers.
+// The questions of a wave are answered in their order, those about lengths with one table for the whole
+// figure: most positions come back in the next wave.
 //
 // The same positions tell whether the attacker keeps a piece. The men which take no part (find_idle in
 // flaws.cpp, src/idle.cpp) mostly follow from them, too, and from more questions of the same kinds.
@@ -22,7 +24,10 @@
 
 struct Yozume {
     enum State { No = 0, Yes = 1, Open = 2 };
-    struct Ask { int id, kind, turn, lo, hi; Bd b; u32 nodes; };   // kind, lo, hi: as in length.h
+    // What becomes of the questions behind one in the same wave: they are all answered, none is once one is
+    // left open, or none is once there is a mate.
+    enum Policy { Every = 1, UntilOpen = 2, UntilMate = 3 };
+    struct Ask { int id, kind, turn, lo, hi; Bd b; u32 nodes; int policy; };   // kind, lo, hi: as in length.h
 
     // What the lanes of the card use to list moves, for one thread of the host.
     struct Moves {
@@ -39,10 +44,10 @@ struct Yozume {
     };
 
     struct Want { bool region = false, yozume = false, inert = false, first = false; };   // first: stop at the first flaw
-    // lengths: limit of a question about the length. budgets: of a question whether a wrong check mates,
-    // one round after the other. most: questions for one figure, and as many again for the idle men.
-    Yozume(Moves& m, const Bd& root, u32 lengths, std::vector<u32> budgets, int most, Want want)
-        : M(m), lengths(lengths), budgets(std::move(budgets)), most(most), want(want) {
+    // limit: nodes of a question. most: questions for one figure, and as many again for the idle men.
+    Yozume(Moves& m, const Bd& root, u32 limit, int most, Want want) : M(m), lengths(limit), most(most), want(want) {
+        for (u32 n : {300u, 3000u}) if (n < limit) budgets.push_back(n);
+        budgets.push_back(limit);
         phase = Root; ask(KLength, root, Atk, 1, MaxLen, lengths); this->root = root;
     }
     std::vector<Ask> asks;    // to be answered; the caller takes them away
@@ -93,7 +98,7 @@ private:
     int ask(int kind, const Bd& b, int turn, int lo, int hi, u32 nodes) {
         const int id = (int)got.size();
         got.push_back(2); plies.push_back(0); ++waiting; ++questions;
-        asks.push_back({id, kind, turn, lo, hi, b, nodes});
+        asks.push_back({id, kind, turn, lo, hi, b, nodes, phase < Wrong ? UntilOpen : phase == Wrong ? UntilMate : Every});
         return id;
     }
     int enter(const Bd& b, int side, int plies) {
@@ -222,15 +227,13 @@ private:
         }
         for (Item& x : left) x.id = ask(KProve, x.b, Def, 0, 0, budgets[0]);
     }
-    // Every wrong check gets a few nodes, and those left open get more in the next round.
+    // Every wrong check gets a few nodes, and those left open more in the next round.
     void rest() {
-        std::vector<Item> open;
-        for (const Item& x : left) {
-            if (got[x.id] == 1) { finish(Yes); return; }
-            if (got[x.id] == 2) open.push_back(x);
-        }
-        left = std::move(open);
-        if (left.empty() || ++round >= budgets.size()) { finish(left.empty() && !drops ? No : Open); return; }
+        std::vector<Item> next;
+        for (Item& x : left) { if (got[x.id] == 1) { finish(Yes); return; } if (got[x.id] == 2) next.push_back(x); }
+        left.swap(next);
+        if (left.empty()) { finish(drops ? Open : No); return; }
+        if (++round == budgets.size()) { finish(Open); return; }
         for (Item& x : left) x.id = ask(KProve, x.b, Def, 0, 0, budgets[round]);
     }
 

@@ -39,33 +39,36 @@
 
 struct Fig { Bd b; int turn; u32 nodes; int pawnMate, kind, lo, hi; };   // nodes: limit of this question, 0 for the common one; kind, lo, hi: length.h
 struct Res { int result; u32 nodes; int depth; };
-struct Group { u32 first, count, round, pad; };
+struct Group { u32 first, count, round; int policy, table; u32 fresh; };   // policy: 0 for questions as they came in, else as in yozume.h; table: of the figure, if about lengths
+static const size_t Together = 16;    // wrong checks of a figure with one table, one after the other
+static const u32 OwnBuckets = 4096;   // of the table a figure keeps for its lengths: fixed, since the answers depend on it
 struct Work {
-    const Tables* T; const Fig* figs; Res* res; const Group* groups; u8* over;
+    const Tables* T; Fig* figs; Res* res; Group* groups; u8* over; u32* order;   // order: places of the groups in the order they came
     unsigned long long* next; unsigned long long* done;   // running numbers of groups: a long-lived process passes 2^32
-    Hot* hot; Slow* slow; Bucket* tt; u32* live;
+    Hot* hot; Slow* slow; Bucket* tt; u32* live; Bucket* own; u32* ownLive;
     u64 count; u32 ring, buckets, limit; int quick; long long cycles; int rounds; u32 budget[8];
 };
 HD bool undecided(int r) { return r == 0 || (r >= RNodes && r < 9 && r != RContra); }
 
 // The last round goes to the limit of the question.
-HD u32 budgetOf(const Work& w, const Fig& f, int round) { return !f.nodes ? w.budget[round] : round == w.rounds - 1 ? f.nodes : mn(f.nodes, w.budget[round]); }
+HD u32 budgetOf(const Work& w, const Group& g, const Fig& f, int round) { return g.policy ? f.nodes : !f.nodes ? w.budget[round] : round == w.rounds - 1 ? f.nodes : mn(f.nodes, w.budget[round]); }
 
 // Lane 0: the next question for this search. False if there is none now.
 __device__ bool nextItem(const Work& w, Hot& h) {
     for (;;) {
         if (h.group >= 0) {
             const Group& g = w.groups[h.group];
-            bool over = (h.item >= 0 && w.res[g.first + h.item].result == RMate) || h.spent >= w.limit;
+            const int last = h.item < 0 ? 0 : w.res[g.first + h.item].result, rounds = g.policy ? 1 : w.rounds;
+            bool over = g.policy == Yozume::Every ? false : g.policy == Yozume::UntilOpen ? last && last != RMate && last != RNoMate : last == RMate || (!g.policy && h.spent >= w.limit);
             while (!over) {
                 if (++h.item >= (int)g.count) {
                     h.item = -1;
-                    if (++h.round >= w.rounds) over = true;
+                    if (++h.round >= rounds) over = true;
                     continue;
                 }
                 // A question with a small limit of its own is not asked again with a larger one.
                 const u32 own = w.figs[g.first + h.item].nodes;
-                if (own && g.round != (u32)h.round && h.round > 0 && w.budget[h.round - 1] >= own) continue;
+                if (!g.policy && own && g.round != (u32)h.round && h.round > 0 && w.budget[h.round - 1] >= own) continue;
                 if (undecided(w.res[g.first + h.item].result)) return true;
             }
             w.over[h.group] = 1;
@@ -74,7 +77,7 @@ __device__ bool nextItem(const Work& w, Hot& h) {
         }
         const u64 q = atomicAdd(w.next, 1ull);  // the host puts it back to count if too high
         if (q >= w.count) return false;
-        h.group = (int)(q % w.ring);
+        h.group = (int)w.order[q % w.ring];
         h.item = -1;
         h.spent = 0;
         h.round = (int)w.groups[h.group].round;
@@ -86,6 +89,11 @@ __device__ bool nextItem(const Work& w, Hot& h) {
 // That is the fastest way for questions that end in it; with many long ones the second copy costs more.
 // Every: also questions about the length (length.h), only used once there are any.
 enum { First = 0, Light = 1, Full = 2, Every = 3 };
+// A question about a length works with the table of its figure.
+template<class P, class S> __device__ __forceinline__ Search<P, true> lengthSearch(const Work& w, Hot& h, S& s, P par) {
+    const size_t t = (size_t)w.groups[h.group].table;
+    return Search<P, true>(s.T, h, s.g, w.own + t * OwnBuckets, w.ownLive + t * (OwnBuckets / 32), OwnBuckets - 1, par);
+}
 template<class P, int Kind> __device__ __forceinline__ void runSlot(const Work& w, Hot& h, int slot, P par) {
     Search<P, Kind == First> s(*w.T, h, w.slow[slot], w.tt + (size_t)slot * w.buckets, w.live + (size_t)slot * (w.buckets / 32), w.buckets - 1, par);
     const long long t0 = clock64();
@@ -109,21 +117,24 @@ template<class P, int Kind> __device__ __forceinline__ void runSlot(const Work& 
                     if (h.maxPly > r.depth) r.depth = h.maxPly;
                 }
                 const bool more = nextItem(w, h);
-                if (more) { const Fig& f = w.figs[w.groups[h.group].first + h.item]; h.b = f.b; h.turn = f.turn; h.pawnMate = f.pawnMate; h.kind = f.kind; h.qlo = f.lo; h.qhi = f.hi; h.budget = budgetOf(w, f, h.round); }
+                if (more) { const Fig& f = w.figs[w.groups[h.group].first + h.item]; h.b = f.b; h.turn = f.turn; h.pawnMate = f.pawnMate; h.kind = f.kind; h.qlo = f.lo; h.qhi = f.hi; h.budget = budgetOf(w, w.groups[h.group], f, h.round); }
                 else h.query = -1;
             }
             par.sync();
             const int q = h.query;
             par.sync();
             if (q == -1) break;
-            if (q == -2) s.fresh();
+            if (q == -2) {
+                if (Kind == Every && h.kind) { if (w.groups[h.group].fresh) lengthSearch(w, h, s, par).fresh(); }
+                else s.fresh();
+            }
             if (par.lane() == 0) h.query = 0;
             par.sync();
-            if (Kind == Every && h.kind) { Search<P, true> x(s.T, h, s.g, s.tt, s.live, s.mask, par); Length<P>(x).begin(); }
+            if (Kind == Every && h.kind) { Search<P, true> x = lengthSearch(w, h, s, par); Length<P>(x).begin(); }
             else s.begin();
         }
         if (Kind == Every && h.kind) {
-            Search<P, true> x(s.T, h, s.g, s.tt, s.live, s.mask, par);
+            Search<P, true> x = lengthSearch(w, h, s, par);
             Length<P> l(x);
             for (int i = 0; i < 16 && h.mode != MDone; ++i) l.stepOnce();
         } else
@@ -144,6 +155,37 @@ template<int WPB, int Kind> __global__ __launch_bounds__(WPB * 32, 16 / WPB) voi
     Warp p; p.l = threadIdx.x & 31;
     runSlot<Warp, Kind>(w, hot[k], blockIdx.x * WPB + k, p);
 }
+
+// Takes new groups and their questions to their places.
+struct Fresh { const Fig* figs; const u32* figAt; u32 figs_; const Group* groups; const u32* groupAt; u32 groups_; u64 start; };
+__global__ void place(Work w, Fresh n) {
+    const u32 i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < n.figs_) { const u32 at = n.figAt[i] & 0x7fffffffu; w.figs[at] = n.figs[i]; Res r; r.result = n.figAt[i] >> 31 ? 9 : 0; r.nodes = 0; r.depth = 0; w.res[at] = r; }
+    if (i < n.groups_) { const u32 at = n.groupAt[i]; w.groups[at] = n.groups[i]; w.over[at] = 0; w.order[(n.start + i) % w.ring] = at; }
+}
+// Pieces of 0 .. size - 1, each a power of two long. A free piece joins its other half.
+struct Pieces {
+    std::vector<std::vector<u32>> free; std::vector<u8> at; int top;   // at: 1 + order of the free piece that begins there
+    explicit Pieces(u32 size) : at(size, 0), top(0) { while ((1u << top) < size) ++top; free.resize(top + 1); add(0, top); }
+    static int order(u32 n) { int k = 0; while ((1u << k) < n) ++k; return k; }
+    void add(u32 p, int k) { free[k].push_back(p); at[p] = (u8)(k + 1); }
+    bool take(u32 n, u32& p) {
+        const int want = order(n);
+        for (int k = want; k <= top; ++k) while (!free[k].empty()) {
+            p = free[k].back(); free[k].pop_back();
+            if (at[p] != k + 1) continue;   // has been joined since
+            at[p] = 0;
+            while (k > want) { --k; add(p + (1u << k), k); }
+            return true;
+        }
+        return false;
+    }
+    void give(u32 p, u32 n) {
+        int k = order(n);
+        for (; k < top && at[p ^ (1u << k)] == k + 1; ++k) { at[p ^ (1u << k)] = 0; p &= ~(1u << k); }
+        add(p, k);
+    }
+};
 
 #define CK(x) do { cudaError_t e_ = (x); if (e_ != cudaSuccess) { fprintf(stderr, "CUDA: %s at line %d\n", cudaGetErrorString(e_), __LINE__); exit(3); } } while (0)
 
@@ -231,7 +273,7 @@ static std::string together(const Fig& f, Extra& e, bool grouped) {
     if (e.rule == 0 || e.post == 0 || f.pawnMate) return "hasYozume, inert and screen need rulef tsume and post MinLength, without ufz";
     return grouped ? "hasYozume, inert and screen cannot be asked in a group" : "";
 }
-struct Item { std::string id; bool json; std::string bad; Fig fig; bool yozume; Extra e; };   // yozume: more than mate or not
+struct Item { int ask = -1; std::string id; bool json; std::string bad; Fig fig; bool yozume; Extra e; };   // yozume: more than mate or not
 struct Job;
 static std::string quoted(const std::string& t) {
     std::string r;
@@ -256,9 +298,9 @@ static const char* flaw(const Yozume& y) {
     if (any(y.idle)) return "inert";
     return !y.known || y.state() == Yozume::Open || !y.idleAsked || any(y.idleOpen) ? "open" : nullptr;
 }
-struct Batch { std::vector<Item> items; bool grouped, flush; Job* job = nullptr; int ask = -1; };   // one group, or a mark to answer everything
+struct Batch { std::vector<Item> items; bool grouped, flush; Job* job = nullptr; int policy = 0; };   // one group, or a mark to answer everything
 // A figure whose other solutions are looked for: its questions go to the card like any others.
-struct Job { Item item; Res root; std::unique_ptr<Yozume> y; unsigned long long nodes = 0; int out = 0; bool told = false; };
+struct Job { Item item; Res root; std::unique_ptr<Yozume> y; unsigned long long nodes = 0; int out = 0, table = -1; bool told = false, begun = false; };
 
 // Reads ahead on its own thread, a limited number of groups.
 struct Reader {
@@ -355,15 +397,18 @@ int main(int argc, char** argv) {
 #define RINGQ (1 << 19)
 #endif
     const u32 ringG = 1 << 17, ringQ = RINGQ;  // groups and questions on the card at a time
+    const u32 Load = 1 << 16;  // questions taken to the card before a launch
     size_t fr, tot; CK(cudaMemGetInfo(&fr, &tot));
-    const size_t need = (size_t)slots * (sizeof(Slow) + sizeof(Hot) + (size_t)buckets * 64 + buckets / 8) + (size_t)ringQ * (sizeof(Fig) + sizeof(Res)) + ringG * 17;
+    const size_t need = (size_t)slots * (sizeof(Slow) + sizeof(Hot) + (size_t)buckets * 64 + buckets / 8) + (size_t)ringQ * (sizeof(Fig) + sizeof(Res)) + ringG * (sizeof(Group) + 5) + (size_t)Load * (sizeof(Fig) + 4) + ringG * (sizeof(Group) + 4);
     fprintf(stderr, "%s: %d searches, %.0f MB of %.0f MB free\n", pr.name, slots, need / 1e6, fr / 1e6);
     if (need + 200000000 > fr) { fprintf(stderr, "not enough memory: lower wps or buckets\n"); return 4; }
     Work w; memset(&w, 0, sizeof w);
     Tables* dT; Fig* dF; Group* dG; unsigned long long* dC;
     CK(cudaMalloc(&dT, sizeof T)); CK(cudaMemcpy(dT, &T, sizeof T, cudaMemcpyHostToDevice));
     CK(cudaMalloc(&dF, (size_t)ringQ * sizeof(Fig))); CK(cudaMalloc(&w.res, (size_t)ringQ * sizeof(Res)));
-    CK(cudaMalloc(&dG, ringG * sizeof(Group))); CK(cudaMalloc(&w.over, ringG)); CK(cudaMemset(w.over, 0, ringG));
+    CK(cudaMalloc(&dG, ringG * sizeof(Group))); CK(cudaMalloc(&w.over, ringG)); CK(cudaMemset(w.over, 0, ringG)); CK(cudaMalloc(&w.order, ringG * 4));
+    Fig* sF; u32* sFa; Group* sG; u32* sGa;   // on their way
+    CK(cudaMalloc(&sF, Load * sizeof(Fig))); CK(cudaMalloc(&sFa, Load * 4)); CK(cudaMalloc(&sG, ringG * sizeof(Group))); CK(cudaMalloc(&sGa, ringG * 4));
     CK(cudaMalloc(&dC, 16)); CK(cudaMemset(dC, 0, 16));
     CK(cudaMalloc(&w.hot, slots * sizeof(Hot))); CK(cudaMalloc(&w.slow, slots * sizeof(Slow)));
     CK(cudaMalloc(&w.tt, (size_t)slots * buckets * 64)); CK(cudaMalloc(&w.live, (size_t)slots * buckets / 8));
@@ -372,21 +417,23 @@ int main(int argc, char** argv) {
         for (auto& h : idle) { h.query = -1; h.group = -1; h.mode = MDone; }
         CK(cudaMemcpy(w.hot, idle.data(), slots * sizeof(Hot), cudaMemcpyHostToDevice));
     }
-    w.T = dT; w.figs = dF; w.groups = dG; w.next = dC; w.done = dC + 1; w.ring = ringG; w.buckets = buckets; w.limit = limit; w.quick = quick;
+    w.T = dT; w.figs = dF; w.groups = dG; w.next = dC; w.done = dC + 1; w.ring = ringG; w.buckets = buckets; w.limit = limit; w.quick = quick; w.own = nullptr; w.ownLive = nullptr;
     w.cycles = (long long)ms * pr.clockRate;
     w.rounds = (int)rounds.size(); for (int i = 0; i < w.rounds; ++i) w.budget[i] = rounds[i];
 
     Reader rd; rd.quick = quick; rd.pawnMate = common.pawnMate; rd.extra = extra; std::thread th([&] { rd.run(fi); });
-    struct Live { std::vector<Item> items; u32 first; bool over; Job* job; int ask; };
+    struct Live { std::vector<Item> items; u32 first; Job* job; };
     std::deque<Batch> own;             // questions about other solutions, before anything new
     struct Told { Job* job; int ask, result, len; };
     std::vector<Told> told;            // answers to them not looked at yet
     size_t jobs = 0;                   // figures with hasYozume or a length under way
     Yozume::Moves moves(T);
-    std::vector<u32> budgets; for (u32 n : {300u, 3000u}) if (n < yNodes) budgets.push_back(n);
-    budgets.push_back(yNodes);
-    std::deque<Live> live;             // groups base .. base + live.size() - 1, oldest first
-    u64 base = 0, finished = 0; u32 headQ = 0, usedQ = 0, seen = 0;
+    std::vector<int> tables;           // free ones
+    size_t room = 1;                   // figures with a table at a time
+    std::vector<Live> group(ringG); std::vector<u32> live, freeG;   // places in use, free ones
+    for (u32 i = ringG; i-- > 0;) freeG.push_back(i);
+    Pieces pieces(ringQ);
+    u64 came = 0, finished = 0; u32 seen = 0;
     bool flushing = false, end = false, lengths = false;
     static const char* reason[] = {"skipped", "", "", "nodes", "depth", "moves", "inconsistent proof", "open", "nodes"};
     // The answer to one figure. other: -1 if not asked for other solutions.
@@ -418,17 +465,22 @@ int main(int argc, char** argv) {
         std::vector<Told> now; now.swap(told);
         for (const Told& t : now) {
             Job& j = *t.job;
-            if (t.ask < 0) { const Extra& e = j.item.e; Yozume::Want want; want.yozume = e.yozume; want.inert = e.inert; want.first = e.first; want.region = e.yozume || e.inert; j.y.reset(new Yozume(moves, j.item.fig.b, yNodes, budgets, (int)yMost, want)); }
+            if (t.ask < 0) { const Extra& e = j.item.e; Yozume::Want want; want.yozume = e.yozume; want.inert = e.inert; want.first = e.first; want.region = e.yozume || e.inert; j.y.reset(new Yozume(moves, j.item.fig.b, yNodes, (int)yMost, want)); j.table = tables.back(); tables.pop_back(); }
             else { --j.out; if (!j.told) j.y->answer(t.ask, t.result, t.len); }
             if (!j.told) {
-                for (auto& a : j.y->asks) {
-                    if (j.y->done()) break;
-                    Batch b; b.grouped = b.flush = false; b.job = &j; b.ask = a.id;
-                    Item x; x.json = false; x.yozume = false; memset(&x.fig, 0, sizeof x.fig); x.fig.b = a.b; x.fig.turn = a.turn; x.fig.nodes = a.nodes; x.fig.kind = a.kind; x.fig.lo = a.lo; x.fig.hi = a.hi;
-                    b.items.push_back(std::move(x)); own.push_back(std::move(b)); ++j.out;
+                // One group for the lengths, in their order, since they share the table. The others in small groups.
+                Batch sets[2];
+                auto send = [&](Batch& b) { if (!b.items.empty()) { j.out += (int)b.items.size(); own.push_back(std::move(b)); b = Batch(); } };
+                if (!j.y->done()) for (auto& a : j.y->asks) {
+                    Batch& b = sets[a.kind == KProve];
+                    b.grouped = b.flush = false; b.job = &j; b.policy = a.policy;
+                    Item x; x.ask = a.id; x.json = x.yozume = false; memset(&x.fig, 0, sizeof x.fig); x.fig.b = a.b; x.fig.turn = a.turn; x.fig.nodes = a.nodes; x.fig.kind = a.kind; x.fig.lo = a.lo; x.fig.hi = a.hi;
+                    b.items.push_back(std::move(x));
+                    if (a.kind == KProve && b.items.size() == Together) send(b);
                 }
+                send(sets[0]); send(sets[1]);
                 j.y->asks.clear();
-                if (j.y->done()) { j.told = true; if (j.y->contradiction) j.root.result = RContra; tell(j.item, j.root, j.y->contradiction ? -1 : j.y->state(), &j); ++seen; --jobs; }
+                if (j.y->done()) { j.told = true; if (j.y->contradiction) j.root.result = RContra; tell(j.item, j.root, j.y->contradiction ? -1 : j.y->state(), &j); ++seen; --jobs; tables.push_back(j.table); }
             }
             if (j.told && !j.out) delete &j;
         }
@@ -440,44 +492,49 @@ int main(int argc, char** argv) {
     double busyEnd = 0; unsigned long long busyNodes = 0; bool dry = false;
     for (;;) {
         // Take up new groups while there is room.
-        std::vector<Fig> nf; std::vector<Res> nr; std::vector<Group> ng; const u32 startQ = headQ; const u64 startG = base + live.size();
+        std::vector<Fig> nf; std::vector<u32> fa, ga; std::vector<Group> ng;
         {
             std::unique_lock<std::mutex> l(rd.m);
             if (live.empty() && !flushing && own.empty() && told.empty()) rd.cv.wait(l, [&] { return !rd.q.empty() || rd.end; });
             auto open = [&]() -> std::deque<Batch>* {   // where the next group comes from
-                while (!own.empty() && own.front().job->told) { Job* j = own.front().job; own.pop_front(); if (!--j->out) delete j; }
                 if (!own.empty()) return &own;
-                if (flushing || rd.q.empty() || (rd.q.front().items.size() == 1 && rd.q.front().items[0].yozume && jobs >= (size_t)slots * 16)) return nullptr;
+                if (flushing || rd.q.empty() || (rd.q.front().items.size() == 1 && rd.q.front().items[0].yozume && jobs >= room)) return nullptr;
                 return &rd.q;
             };
             std::deque<Batch>* from;
-            while (live.size() < ringG / 2 && (from = open())) {
+            while (!freeG.empty() && (from = open())) {
                 Batch& b = from->front();
                 if (b.flush) { flushing = true; from->pop_front(); break; }
                 const u32 n = (u32)b.items.size();
-                // Groups lie in one piece. Without room at the end of the ring the next one starts anew (below).
-                if (headQ + n > ringQ || usedQ + n > ringQ / 2) break;
-                Group g; g.first = headQ; g.count = n; g.round = b.grouped ? 0 : (u32)w.rounds - 1; g.pad = 0;
-                for (auto& x : b.items) { nf.push_back(x.fig); Res r; r.result = x.bad.empty() ? 0 : 9; r.nodes = 0; r.depth = 0; nr.push_back(r); }
-                ng.push_back(g); headQ += n; usedQ += n;
-                Live v; v.items = std::move(b.items); v.first = g.first; v.over = false; v.job = b.job; v.ask = b.ask;
-                if (v.items[0].yozume && v.items[0].bad.empty()) ++jobs;
-                live.push_back(std::move(v));
+                Group g;
+                if ((!nf.empty() && nf.size() + n > Load) || !pieces.take(n, g.first)) break; 
+                g.count = n; g.round = b.grouped || b.policy ? 0 : (u32)w.rounds - 1; g.policy = b.policy; g.table = -1; g.fresh = 0;
+                if (b.job && b.items[0].fig.kind != KProve) { g.table = b.job->table; g.fresh = !b.job->begun; b.job->begun = true; }
+                for (u32 i = 0; i < n; ++i) { nf.push_back(b.items[i].fig); fa.push_back(g.first + i + (b.items[i].bad.empty() ? 0 : 1u << 31)); }
+                ng.push_back(g); ga.push_back(freeG.back()); freeG.pop_back();
+                Live v; v.items = std::move(b.items); v.first = g.first; v.job = b.job;
+                if (v.items[0].yozume && v.items[0].bad.empty() && !jobs++ && !w.own) {   // the first one: tables for as many figures as there is memory
+                    size_t free, all; CK(cudaMemGetInfo(&free, &all));
+                    const size_t one = OwnBuckets * 64 + OwnBuckets / 8, spare = (size_t)300 << 20;
+                    room = std::min((size_t)slots * 16, free > spare ? (free - spare) / one : 0);
+                    if (room < 64) { fprintf(stderr, "not enough GPU memory for lengths: use a smaller hash or wps\n"); exit(2); }
+                    CK(cudaMalloc(&w.own, room * OwnBuckets * 64)); CK(cudaMalloc(&w.ownLive, room * OwnBuckets / 8));
+                    for (size_t i = room; i-- > 0;) tables.push_back((int)i);
+                    fprintf(stderr, "lengths of %zu figures at a time, %.0f MB\n", room, room * one / 1e6);
+                }
+                group[ga.back()] = std::move(v); live.push_back(ga.back());
                 from->pop_front();
             }
-            if (ng.empty() && (from = open()) && !from->front().flush && headQ + from->front().items.size() > ringQ && usedQ <= ringQ / 2) headQ = 0;
             end = rd.end && rd.q.empty() && !jobs;
             rd.cv.notify_all();
         }
         if (!ng.empty()) {
-            CK(cudaMemcpy(dF + startQ, nf.data(), nf.size() * sizeof(Fig), cudaMemcpyHostToDevice));
-            CK(cudaMemcpy(w.res + startQ, nr.data(), nr.size() * sizeof(Res), cudaMemcpyHostToDevice));
-            for (size_t i = 0; i < ng.size();) {
-                const u32 at = (u32)((startG + i) % ringG); const size_t n = std::min(ng.size() - i, (size_t)(ringG - at));
-                CK(cudaMemcpy(dG + at, &ng[i], n * sizeof(Group), cudaMemcpyHostToDevice));
-                CK(cudaMemset(w.over + at, 0, n));
-                i += n;
-            }
+            CK(cudaMemcpy(sF, nf.data(), nf.size() * sizeof(Fig), cudaMemcpyHostToDevice)); CK(cudaMemcpy(sFa, fa.data(), fa.size() * 4, cudaMemcpyHostToDevice));
+            CK(cudaMemcpy(sG, ng.data(), ng.size() * sizeof(Group), cudaMemcpyHostToDevice)); CK(cudaMemcpy(sGa, ga.data(), ga.size() * 4, cudaMemcpyHostToDevice));
+            Fresh f; f.figs = sF; f.figAt = sFa; f.figs_ = (u32)nf.size(); f.groups = sG; f.groupAt = sGa; f.groups_ = (u32)ng.size(); f.start = came;
+            place<<<(f.figs_ + 255) / 256, 256>>>(w, f);   // no group is empty
+            CK(cudaGetLastError());
+            came += ng.size();
         }
         if (live.empty()) {
             if (!told.empty()) { follow(); continue; }
@@ -486,7 +543,7 @@ int main(int argc, char** argv) {
             if (end) break;
             continue;
         }
-        w.count = base + live.size();
+        w.count = came;
         if (jobs) lengths = true;
         if (lengths) kernel<WPB, Every><<<blocks, WPB * 32>>>(w);
         else if (kind == First) kernel<WPB, First><<<blocks, WPB * 32>>>(w);
@@ -499,21 +556,21 @@ int main(int argc, char** argv) {
         if (end && !dry && c[0] >= w.count) {  // from here on searches run idle
             dry = true; busyEnd = since(); busyNodes = total;
             CK(cudaMemcpy(res.data(), w.res, (size_t)ringQ * sizeof(Res), cudaMemcpyDeviceToHost));
-            for (auto& v : live) for (size_t i = 0; i < v.items.size() && !v.over; ++i) busyNodes += res[v.first + i].nodes;
+            for (u32 g : live) for (size_t i = 0; i < group[g].items.size(); ++i) busyNodes += res[group[g].first + i].nodes;
         }
         if (c[0] > w.count) { c[0] = w.count; CK(cudaMemcpy(dC, c, 8, cudaMemcpyHostToDevice)); ++starved; }
         if (c[1] == finished) continue;
         finished = c[1];
         CK(cudaMemcpy(over.data(), w.over, ringG, cudaMemcpyDeviceToHost));
         CK(cudaMemcpy(res.data(), w.res, (size_t)ringQ * sizeof(Res), cudaMemcpyDeviceToHost));
-        for (size_t g = 0; g < live.size(); ++g) {
-            Live& v = live[g];
-            if (v.over || !over[(base + g) % ringG]) continue;
-            v.over = true;
+        size_t kept = 0;
+        for (size_t k = 0; k < live.size(); ++k) {
+            Live& v = group[live[k]];
+            if (!over[live[k]]) { live[kept++] = live[k]; continue; }
             for (size_t i = 0; i < v.items.size(); ++i) {
                 const Res& x = res[v.first + i]; Item& it = v.items[i];
                 total += x.nodes; ++questions;
-                if (v.job) { v.job->nodes += x.nodes; told.push_back({v.job, v.ask, x.result, x.depth}); continue; }
+                if (v.job) { v.job->nodes += x.nodes; told.push_back({v.job, it.ask, x.result, x.depth}); continue; }
                 if (it.yozume && it.bad.empty()) {
                     if (x.result == RMate) { Job* job = new Job; job->item = std::move(it); job->root = x; told.push_back({job, -1, 0, 0}); continue; }
                     --jobs;
@@ -521,9 +578,11 @@ int main(int argc, char** argv) {
                 tell(it, x, -1, nullptr);
             }
             if (!v.job && !(v.items[0].yozume && res[v.first].result == RMate)) ++seen;
+            pieces.give(v.first, (u32)v.items.size()); freeG.push_back(live[k]);
+            v.items.clear();
         }
+        live.resize(kept);
         fflush(fo);
-        while (!live.empty() && live.front().over) { usedQ -= (u32)live.front().items.size(); live.pop_front(); ++base; }
     }
     th.join();
     const double s = since();
