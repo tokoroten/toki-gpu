@@ -39,7 +39,7 @@ public:
     }
 };
 }
-// reference ROUNDS MB THREADS < questions. Lines with the same number are the questions about one
+// reference ROUNDS MB THREADS [allow] < questions (allow: mate by a pawn drop is legal). Lines with the same number are the questions about one
 // figure: they share the table, and the first mate ends the figure (Session::find_yozume).
 int main(int argc, char** argv) {
     using namespace tsume;
@@ -59,7 +59,9 @@ int main(int argc, char** argv) {
     std::atomic<size_t> next{0};
     auto t0 = std::chrono::steady_clock::now();
     table::initialize();
+    const bool allow = argc>4 && !strcmp(argv[4],"allow");
     auto work = [&] {
+        switches.pawn_mate = allow;
         auto e = std::make_unique<Session::Impl>(hash);
         for (size_t g; (g = next++)+1 < start.size();) {
             bool keep = false, mate = false;

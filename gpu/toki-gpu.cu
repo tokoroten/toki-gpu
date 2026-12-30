@@ -2,7 +2,8 @@
 // children of a node. The program needs no other solver and no other process: JSON lines
 // in, JSON lines out, with the fields of toki-batch (id, sfen -> id, verdict, state, nodes).
 //
-//   toki-gpu [nodes=N] [rounds=300,90000] [buckets=65536] [wps=12] [group_nodes=N] [quick=1] [slice=MS] [in=FILE] [out=FILE]
+//   toki-gpu [nodes=N] [rounds=300,90000] [hash=MIB | buckets=65536] [ufz=allow] [wps=16] [group_nodes=N]
+//            [quick=1] [slice=MS] [in=FILE] [out=FILE]
 //
 // nodes: budget of a question. wps: searches per SM. buckets: size of each table, 64 bytes a
 // bucket. New lines are taken up while others are still being searched, and an answer is
@@ -12,8 +13,10 @@
 // ends the group (questions not decided by then are "skipped"), as in Session::find_yozume.
 // group_nodes=N: a group that has used N nodes without a mate is given up; what is left of it is
 // "skipped" too. One group is one search after another, so a long one holds up the end.
-// quick=1: only the first of Toki's passes, at most 16,384 nodes a question, about a fifth
-// faster. Questions it leaves open that Toki would have settled in the next pass: 1 in 5,000.
+// quick=1: only the first of Toki's passes, at most 16,384 nodes a question. Questions it leaves open
+// that Toki would have settled in the next pass: 1 in 5,000.
+// hash, ufz and the fields nodes and ufz of a line are those of toki-batch. Every other option of it is
+// refused unless its value asks for nothing (rulef none, post None, yozume false, ...).
 // After an empty line the program answers everything before it, then writes an empty line.
 // Searches keep their state between launches, so that no launch lasts long (the card also
 // drives the display). Lines "number TAB sfen" give "number TAB code TAB nodes TAB depth";
@@ -31,7 +34,7 @@
 #include <map>
 #include <algorithm>
 
-struct Fig { Bd b; int turn; int pad; };
+struct Fig { Bd b; int turn; u32 nodes; int pawnMate, pad; };   // nodes: limit of this question, 0 for the common one
 struct Res { int result; u32 nodes; int depth; };
 struct Group { u32 first, count, round, pad; };
 struct Work {
@@ -41,6 +44,9 @@ struct Work {
     u32 count, ring, buckets, limit; long long cycles; int rounds; u32 budget[8];
 };
 HD bool undecided(int r) { return r == 0 || (r >= RNodes && r < 9 && r != RContra); }
+
+// The last round goes to the limit of the question.
+HD u32 budgetOf(const Work& w, const Fig& f, int round) { return !f.nodes ? w.budget[round] : round == w.rounds - 1 ? f.nodes : mn(f.nodes, w.budget[round]); }
 
 // Lane 0: the next question for this search. False if there is none now.
 __device__ bool nextItem(const Work& w, Hot& h) {
@@ -54,6 +60,9 @@ __device__ bool nextItem(const Work& w, Hot& h) {
                     if (++h.round >= w.rounds) over = true;
                     continue;
                 }
+                // A question with a small limit of its own is not asked again with a larger one.
+                const u32 own = w.figs[g.first + h.item].nodes;
+                if (own && g.round != (u32)h.round && h.round > 0 && w.budget[h.round - 1] >= own) continue;
                 if (undecided(w.res[g.first + h.item].result)) return true;
             }
             w.over[h.group] = 1;
@@ -70,15 +79,18 @@ __device__ bool nextItem(const Work& w, Hot& h) {
     }
 }
 
-template<class P, bool Heavy> __device__ __forceinline__ void runSlot(const Work& w, Hot& h, int slot, P par) {
-    Search<P, Heavy> s(*w.T, h, w.slow[slot], w.tt + (size_t)slot * w.buckets, w.live + (size_t)slot * (w.buckets / 32), w.buckets - 1, par);
+// First: only the first pass (quick=1). Light: all passes, with a copy of the search for the first one.
+// That is the fastest way for questions that end in it; with many long ones the second copy costs more.
+enum { First = 0, Light = 1, Full = 2 };
+template<class P, int Kind> __device__ __forceinline__ void runSlot(const Work& w, Hot& h, int slot, P par) {
+    Search<P, Kind == First> s(*w.T, h, w.slow[slot], w.tt + (size_t)slot * w.buckets, w.live + (size_t)slot * (w.buckets / 32), w.buckets - 1, par);
     const long long t0 = clock64();
     const u32* src = (const u32*)&w.hot[slot]; u32* dst = (u32*)&h;
     for (u32 i = par.lane(); i < sizeof(Hot) / 4; i += P::W) dst[i] = src[i];
     par.sync();
     for (;;) {
         if (h.mode == MDone) {
-            const int p = h.query >= 0 ? s.nextPass() : -1;
+            const int p = Kind != First && h.query >= 0 ? s.nextPass() : -1;
             par.sync();
             if (p >= 0) {
                 if (par.lane() == 0) h.b = w.figs[w.groups[h.group].first + h.item].b;
@@ -93,7 +105,7 @@ template<class P, bool Heavy> __device__ __forceinline__ void runSlot(const Work
                     if (h.maxPly > r.depth) r.depth = h.maxPly;
                 }
                 const bool more = nextItem(w, h);
-                if (more) { const Fig& f = w.figs[w.groups[h.group].first + h.item]; h.b = f.b; h.turn = f.turn; h.budget = w.budget[h.round]; }
+                if (more) { const Fig& f = w.figs[w.groups[h.group].first + h.item]; h.b = f.b; h.turn = f.turn; h.pawnMate = f.pawnMate; h.budget = budgetOf(w, f, h.round); }
                 else h.query = -1;
             }
             par.sync();
@@ -105,18 +117,22 @@ template<class P, bool Heavy> __device__ __forceinline__ void runSlot(const Work
             par.sync();
             s.begin();
         }
-        for (int i = 0; i < 16 && h.mode != MDone; ++i) s.stepOnce();
+        if (Kind == Light && h.pass == Direct) {
+            Search<P, true> x(s.T, h, s.g, s.tt, s.live, s.mask, par);
+            for (int i = 0; i < 16 && h.mode != MDone; ++i) x.stepOnce();
+        } else for (int i = 0; i < 16 && h.mode != MDone; ++i) s.stepOnce();
         if (par.ballot(par.lane() == 0 && clock64() - t0 > w.cycles)) break;  // all leave together
     }
     par.sync();
     u32* back = (u32*)&w.hot[slot]; const u32* from = (const u32*)&h;
     for (u32 i = par.lane(); i < sizeof(Hot) / 4; i += P::W) back[i] = from[i];
 }
-template<int WPB, bool Heavy> __global__ void kernel(Work w) {
+// The bounds let the compiler use as many registers as leave room for 16 warps on an SM.
+template<int WPB, int Kind> __global__ __launch_bounds__(WPB * 32, 16 / WPB) void kernel(Work w) {
     __shared__ Hot hot[WPB];
     const int k = threadIdx.x >> 5;
     Warp p; p.l = threadIdx.x & 31;
-    runSlot<Warp, Heavy>(w, hot[k], blockIdx.x * WPB + k, p);
+    runSlot<Warp, Kind>(w, hot[k], blockIdx.x * WPB + k, p);
 }
 
 #define CK(x) do { cudaError_t e_ = (x); if (e_ != cudaSuccess) { fprintf(stderr, "CUDA: %s at line %d\n", cudaGetErrorString(e_), __LINE__); exit(3); } } while (0)
@@ -125,25 +141,82 @@ static const int WPB = 4;
 static cudaDeviceProp pr;
 static Tables T;
 
-// The raw text of a field of a flat JSON object.
-static std::string field(const std::string& l, const char* name) {
-    std::string k = std::string("\"") + name + "\"";
-    size_t i = l.find(k);
-    if (i == l.npos) return "";
-    i = l.find(':', i + k.size());
-    if (i == l.npos) return "";
-    i = l.find_first_not_of(" ", i + 1);
-    if (i == l.npos) return "";
-    if (l[i] == '"') { size_t j = i + 1; while (j < l.size() && l[j] != '"') j += l[j] == '\\' ? 2 : 1; return l.substr(i, j - i + 1); }
-    size_t j = l.find_first_of(",}", i);
-    return l.substr(i, j - i);
+static const u32 MaxNodes = (1u << 28) - 1;
+static bool number(const std::string& v, u32 low, u32 high, u32& to) {
+    if (v.empty() || v.size() > 10 || v.find_first_not_of("0123456789") != v.npos) return false;
+    const unsigned long long n = strtoull(v.c_str(), 0, 10);
+    if (n < low || n > high) return false;
+    to = (u32)n; return true;
 }
-struct Item { std::string id; bool json; const char* bad; Fig fig; };
+// The fields of a flat JSON object as raw text. False if it is anything else.
+static bool fields(const std::string& l, std::vector<std::pair<std::string, std::string>>& to) {
+    size_t i = 0;
+    auto space = [&] { while (i < l.size() && (l[i] == ' ' || l[i] == '\t')) ++i; };
+    auto text = [&](std::string& t) {
+        const size_t a = i;
+        if (i >= l.size() || l[i] != '"') return false;
+        for (++i; i < l.size() && l[i] != '"'; ++i) if (l[i] == '\\') ++i;
+        if (i >= l.size()) return false;
+        t = l.substr(a, ++i - a); return true;
+    };
+    space(); if (i >= l.size() || l[i++] != '{') return false;
+    space(); if (i < l.size() && l[i] == '}') { ++i; space(); return i == l.size(); }
+    for (;;) {
+        std::string k, v;
+        space(); if (!text(k)) return false;
+        space(); if (i >= l.size() || l[i++] != ':') return false;
+        space();
+        if (i < l.size() && l[i] == '"') { if (!text(v)) return false; }
+        else {
+            const size_t a = i; int deep = 0;   // a list is kept as it is
+            for (; i < l.size() && (deep || (l[i] != ',' && l[i] != '}' && l[i] != ' ' && l[i] != '\t')); ++i) {
+                if (l[i] == '[') ++deep; else if (l[i] == ']') --deep;
+                else if (l[i] == '"') { std::string t; if (!text(t)) return false; --i; }
+            }
+            v = l.substr(a, i - a);
+            if (v.empty()) return false;
+        }
+        k = k.substr(1, k.size() - 2);
+        for (auto& x : to) if (x.first == k) return false;
+        to.push_back({k, v});
+        space(); if (i >= l.size()) return false;
+        if (l[i] == ',') { ++i; continue; }
+        if (l[i++] != '}') return false;
+        space(); return i == l.size();
+    }
+}
+// Options of toki-batch. Each one is either obeyed or refused, never ignored: "" if it is obeyed.
+static std::string option(const std::string& k, std::string v, Fig& f, bool quick) {
+    if (v.size() > 1 && v[0] == '"') v = v.substr(1, v.size() - 2);
+    if (k == "nodes") {
+        if (!number(v, 1, MaxNodes, f.nodes)) return "bad nodes (from 1 to 268435455)";
+        if (quick) f.nodes = mn(f.nodes, QuickProof);
+        return "";
+    }
+    if (k == "ufz") {
+        if (v == "allow" || v == "true") f.pawnMate = 1; else if (v == "forbid" || v == "false") f.pawnMate = 0;
+        else return "bad ufz (allow, forbid, true or false)";
+        return "";
+    }
+    if (k == "rulef") return v == "none" || v == "0" ? "" : "rulef other than none is not supported on the GPU";
+    if (k == "post") return v == "None" ? "" : "post other than None is not supported on the GPU";
+    for (const char* n : {"listMoves", "region", "yozume", "hasYozume", "inert", "ufzRoute", "checkLine", "screen", "firstFlaw", "replies",
+                          "shortRecapture", "movingBlocks", "surplusTies", "keepTable", "graph"})
+        if (k == n) return v == "false" ? "" : k + " is not supported on the GPU";
+    for (const char* n : {"moves", "maxlen", "multipv", "regionMax", "checkDepth"}) if (k == n) return k + " is not supported on the GPU";
+    return "unknown field " + k;
+}
+struct Item { std::string id; bool json; std::string bad; Fig fig; };
+static std::string quoted(const std::string& t) {
+    std::string r;
+    for (char c : t) { if (c == '"' || c == '\\') r += '\\'; r += (unsigned char)c < 32 ? ' ' : c; }
+    return r;
+}
 struct Batch { std::vector<Item> items; bool grouped, flush; };   // one group, or a mark to answer everything
 
 // Reads ahead on its own thread, a limited number of groups.
 struct Reader {
-    std::mutex m; std::condition_variable cv; std::deque<Batch> q; bool end = false;
+    std::mutex m; std::condition_variable cv; std::deque<Batch> q; bool end = false, quick = false; int pawnMate = 0;
     void put(Batch&& b) { std::unique_lock<std::mutex> l(m); cv.wait(l, [&] { return q.size() < 200000; }); q.push_back(std::move(b)); cv.notify_all(); }
     void run(FILE* f) {
         static char line[8192];
@@ -155,14 +228,22 @@ struct Reader {
             if (l.empty()) { close(); Batch b; b.grouped = false; b.flush = true; put(std::move(b)); continue; }
             Item x; x.json = l[0] == '{';
             std::string sfen, group;
+            memset(&x.fig, 0, sizeof x.fig); x.fig.pawnMate = pawnMate;
             if (x.json) {
-                x.id = field(l, "id"); sfen = field(l, "sfen"); group = field(l, "group");
-                if (sfen.size() > 1) sfen = sfen.substr(1, sfen.size() - 2);
+                std::vector<std::pair<std::string, std::string>> all;
+                if (!fields(l, all)) x.bad = "bad json";
+                for (auto& a : all) {
+                    if (a.first == "id") { if (a.second[0] == '[') x.bad = "bad id"; else x.id = a.second; }
+                    else if (a.first == "group") group = a.second;
+                    else if (a.first == "sfen") { if (a.second[0] == '"') sfen = a.second.substr(1, a.second.size() - 2); }
+                    else { const std::string e = option(a.first, a.second, x.fig, quick); if (x.bad.empty()) x.bad = e; }
+                }
+                if (x.bad.empty() && sfen.empty()) x.bad = "no sfen";
             } else { size_t t = l.find('\t'); if (t == l.npos) t = l.size() - 1; x.id = group = l.substr(0, t); sfen = l.substr(t + 1); }
-            memset(&x.fig, 0, sizeof x.fig);
-            x.bad = parseSfen(T, sfen.c_str(), x.fig.b, x.fig.turn);
+            if (x.bad.empty()) if (const char* e = parseSfen(T, sfen.c_str(), x.fig.b, x.fig.turn)) x.bad = e;
             if (group.empty() || group != last || cur.items.size() >= 4096) close();
-            if (!x.bad && !cur.items.empty() && !cur.items[0].bad && stockSum(x.fig.b) != stockSum(cur.items[0].fig.b)) close();  // not the same figure
+            if (x.bad.empty() && !cur.items.empty() && cur.items[0].bad.empty() &&
+                (stockSum(x.fig.b) != stockSum(cur.items[0].fig.b) || x.fig.pawnMate != cur.items[0].fig.pawnMate)) close();  // not the same figure
             cur.items.push_back(std::move(x)); cur.grouped = !group.empty(); last = group;
             if (group.empty()) close();
         }
@@ -173,31 +254,39 @@ struct Reader {
 
 int main(int argc, char** argv) {
     std::string in, out; std::vector<u32> rounds = {300, 90000};
-    u32 nodes = 2000000, buckets = 65536, limit = ~0u; bool quick = false; int ms = 60, wps = 12;
+    u32 nodes = 2000000, buckets = 65536, limit = ~0u, ms = 60, wps = 16, one = 0; bool quick = false; Fig common; memset(&common, 0, sizeof common);
     for (int i = 1; i < argc; ++i) {
-        std::string a = argv[i]; const size_t e = a.find('='); const std::string k = a.substr(0, e), v = e == a.npos ? "" : a.substr(e + 1);
-        if (k == "nodes") nodes = strtoul(v.c_str(), 0, 10);
-        else if (k == "rounds") { rounds.clear(); for (size_t j = 0; j < v.size();) { rounds.push_back(strtoul(v.c_str() + j, 0, 10)); j = v.find(',', j); if (j == v.npos) break; ++j; } }
-        else if (k == "buckets") buckets = strtoul(v.c_str(), 0, 10);
-        else if (k == "group_nodes") limit = strtoul(v.c_str(), 0, 10);
-        else if (k == "quick") quick = v != "0";
-        else if (k == "wps") wps = atoi(v.c_str());
-        else if (k == "slice") ms = atoi(v.c_str());
-        else if (k == "in") in = v;
-        else if (k == "out") out = v;
-        else { fprintf(stderr, "bad argument %s\n", argv[i]); return 2; }
+        const std::string a = argv[i]; const size_t e = a.find('='); const std::string k = a.substr(0, e), v = e == a.npos ? "" : a.substr(e + 1);
+        bool ok = true;
+        if (k == "nodes") ok = number(v, 1, MaxNodes, nodes);
+        else if (k == "rounds") {
+            rounds.clear();
+            for (size_t j = 0; ok && j <= v.size();) { const size_t c = std::min(v.find(',', j), v.size()); u32 n = 0; ok = number(v.substr(j, c - j), 1, MaxNodes, n) && (rounds.empty() || n > rounds.back()); rounds.push_back(n); j = c + 1; }
+        }
+        else if (k == "buckets") ok = number(v, 8192, 1u << 25, buckets) && !(buckets & (buckets - 1));
+        else if (k == "hash") { u32 mb = 0; if ((ok = number(v, 1, 2048, mb))) for (buckets = 8192; buckets / 8192 * 2 <= mb; buckets *= 2) {} }   // as large as the table Toki makes of it
+        else if (k == "group_nodes") ok = number(v, 1, ~0u, limit);
+        else if (k == "quick") { quick = v != "0"; ok = v == "0" || v == "1"; }
+        else if (k == "wps") ok = number(v, WPB, 64, wps);
+        else if (k == "slice") ok = number(v, 1, 1000, ms);
+        else if (k == "threads") ok = number(v, 1, 1, one);
+        else if (k == "in" && !v.empty()) in = v;
+        else if (k == "out" && !v.empty()) out = v;
+        else if (k == "ufz" || k == "rulef" || k == "post") { const std::string e = option(k, v, common, false); if (!e.empty()) { fprintf(stderr, "%s\n", e.c_str()); return 2; } }
+        else ok = false;
+        if (!ok) { fprintf(stderr, "bad argument %s\n", argv[i]); return 2; }
     }
     if (quick) nodes = mn(nodes, QuickProof);
     while (!rounds.empty() && rounds.back() >= nodes) rounds.pop_back();
     rounds.push_back(nodes);
-    if (!nodes || nodes >= 1u << 28 || buckets < 8192 || (buckets & (buckets - 1)) || wps < WPB || rounds.size() > 8) { fprintf(stderr, "bad argument\n"); return 2; }
+    if (rounds.size() > 8) { fprintf(stderr, "too many rounds\n"); return 2; }
     FILE* fi = in.empty() ? stdin : fopen(in.c_str(), "r");
     FILE* fo = out.empty() ? stdout : fopen(out.c_str(), "w");
     if (!fi || !fo) { fprintf(stderr, "cannot open a file\n"); return 2; }
     initTables(T);
     CK(cudaSetDeviceFlags(cudaDeviceScheduleBlockingSync));  // do not spin a CPU core
     CK(cudaGetDeviceProperties(&pr, 0));
-    const bool heavy = !quick;
+    const int kind = quick ? First : nodes <= QuickProof ? Light : Full;
     const int blocks = pr.multiProcessorCount * wps / WPB, slots = blocks * WPB;
     const u32 ringG = 1 << 17, ringQ = 1 << 19;  // groups and questions on the card at a time
     size_t fr, tot; CK(cudaMemGetInfo(&fr, &tot));
@@ -221,7 +310,7 @@ int main(int argc, char** argv) {
     w.cycles = (long long)ms * pr.clockRate;
     w.rounds = (int)rounds.size(); for (int i = 0; i < w.rounds; ++i) w.budget[i] = rounds[i];
 
-    Reader rd; std::thread th([&] { rd.run(fi); });
+    Reader rd; rd.quick = quick; rd.pawnMate = common.pawnMate; std::thread th([&] { rd.run(fi); });
     struct Live { std::vector<Item> items; u32 first; bool over; };
     std::deque<Live> live;             // groups base .. base + live.size() - 1, oldest first
     u32 base = 0, headQ = 0, usedQ = 0, finished = 0, seen = 0;
@@ -251,7 +340,7 @@ int main(int argc, char** argv) {
                 if (usedQ + skip + n > ringQ / 2) break;
                 if (skip) break;
                 Group g; g.first = headQ; g.count = n; g.round = b.grouped ? 0 : (u32)w.rounds - 1; g.pad = 0;
-                for (auto& x : b.items) { nf.push_back(x.fig); Res r; r.result = x.bad ? 9 : 0; r.nodes = 0; r.depth = 0; nr.push_back(r); }
+                for (auto& x : b.items) { nf.push_back(x.fig); Res r; r.result = x.bad.empty() ? 0 : 9; r.nodes = 0; r.depth = 0; nr.push_back(r); }
                 ng.push_back(g); headQ += n; usedQ += n;
                 Live v; v.items = std::move(b.items); v.first = g.first; v.over = false; live.push_back(std::move(v));
                 rd.q.pop_front();
@@ -276,7 +365,9 @@ int main(int argc, char** argv) {
             continue;
         }
         w.count = base + (u32)live.size();
-        if (heavy) kernel<WPB, true><<<blocks, WPB * 32>>>(w); else kernel<WPB, false><<<blocks, WPB * 32>>>(w);
+        if (kind == First) kernel<WPB, First><<<blocks, WPB * 32>>>(w);
+        else if (kind == Light) kernel<WPB, Light><<<blocks, WPB * 32>>>(w);
+        else kernel<WPB, Full><<<blocks, WPB * 32>>>(w);
         CK(cudaGetLastError());
         u32 c[2]; CK(cudaMemcpy(c, dC, 8, cudaMemcpyDeviceToHost));
         ++launches;
@@ -299,7 +390,7 @@ int main(int argc, char** argv) {
                 total += x.nodes; ++questions;
                 if (!it.json) { fprintf(fo, "%s\t%d\t%u\t%d\n", it.id.c_str(), r, x.nodes, x.depth); continue; }
                 fprintf(fo, "{\"id\":%s", it.id.empty() ? "null" : it.id.c_str());
-                if (r == 9) fprintf(fo, ",\"verdict\":\"error\",\"error\":\"%s\"", it.bad);
+                if (r == 9) fprintf(fo, ",\"verdict\":\"error\",\"error\":\"%s\"", quoted(it.bad).c_str());
                 else if (r == RMate || r == RNoMate) fprintf(fo, ",\"verdict\":\"%s\",\"state\":\"proven\",\"nodes\":%u", r == RMate ? "mate" : "nomate", x.nodes);
                 else if (r == RContra) fprintf(fo, ",\"verdict\":\"error\",\"error\":\"inconsistent proof\"");
                 else fprintf(fo, ",\"verdict\":\"unknown\",\"reason\":\"%s\",\"nodes\":%u", reason[r], x.nodes);

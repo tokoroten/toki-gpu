@@ -10,12 +10,13 @@
 #include <memory>
 #include <cstdlib>
 #include <cstring>
-// host ROUNDS BUCKETS THREADS < questions, as reference.cpp.
+// host ROUNDS BUCKETS THREADS [allow] < questions, as reference.cpp.
 int main(int argc, char** argv) {
     std::vector<u32> rounds;
     for (char* q = strtok(argv[1], ","); q; q = strtok(nullptr, ",")) rounds.push_back(atoi(q));
     const u32 buckets = atoi(argv[2]);
     const int jobs = atoi(argv[3]);
+    const int pawnMate = argc > 4 && !strcmp(argv[4], "allow");
     static Tables T; initTables(T);
     struct Item { std::string id; Bd b; int turn, result; u64 nodes; int depth; };
     std::vector<Item> in; std::vector<size_t> start;
@@ -34,7 +35,7 @@ int main(int argc, char** argv) {
         std::vector<Bucket> tt(buckets); std::vector<u32> live(buckets / 32);
         Search<One> s(T, *h, *g, tt.data(), live.data(), buckets - 1, One());
         for (size_t f; (f = next++) + 1 < start.size();) {
-            s.fresh();
+            s.fresh(); h->pawnMate = pawnMate;
             bool mate = false;
             for (u32 budget : rounds) for (size_t i = start[f]; i < start[f + 1] && !mate; ++i) {
                 Item& x = in[i];

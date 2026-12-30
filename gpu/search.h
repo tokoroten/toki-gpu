@@ -129,7 +129,7 @@ HD u32 required_before(u32 h, u32 m) {
 // ---------------------------------------------------------------- tables
 // Directions 0-3 go up in the square number, 4-7 down.
 struct Tables {
-    B3 ray[8][81];
+    B3 ray[8][81], rookRay[81], bishRay[81];
     B3 step[2][5][81];     // pawn, knight, silver, gold, king
     B3 valid[2][4];        // 0: anywhere, 1: pawn and lance, 2: knight
     B3 zone;               // promotion zone of the attacker
@@ -165,6 +165,8 @@ inline void initTables(Tables& T) {
                 T.ray[d][s] = T.ray[d][s] | sqb(t);
                 T.dirOf[s][t] = (u8)d;
             }
+        T.rookRay[s] = T.ray[0][s] | T.ray[1][s] | T.ray[4][s] | T.ray[5][s];
+        T.bishRay[s] = T.ray[2][s] | T.ray[3][s] | T.ray[6][s] | T.ray[7][s];
         T.file[x] = T.file[x] | sqb(s);
         if (y < 3) T.zone = T.zone | sqb(s);
         if (y >= 6) T.zoneD = T.zoneD | sqb(s);
@@ -190,33 +192,34 @@ inline void initTables(Tables& T) {
     }
 }
 
-// Squares reached from a square along one ray, up to and including the first man.
-HD B3 slide(const Tables& T, int d, int s, B3 occ) {
-    B3 r = T.ray[d][s], x = r & occ;
-    if (d < 4) {
-        if (x.a) return mk(r.a & (x.a ^ (x.a - 1)), 0, 0);
-        if (x.b) return mk(r.a, r.b & (x.b ^ (x.b - 1)), 0);
-        if (x.c) return mk(r.a, r.b, r.c & (x.c ^ (x.c - 1)));
-    } else {
-        if (x.c) return mk(0, 0, r.c & (~0u << msb(x.c)));
-        if (x.b) return mk(0, r.b & (~0u << msb(x.b)), r.c);
-        if (x.a) return mk(r.a & (~0u << msb(x.a)), r.b, r.c);
-    }
-    return r;
+// Squares reached along a ray, up to and including the first man, for rays going up and down in the
+// square number. No branches: the lanes of a warp look from different squares.
+HD B3 slideUp(B3 r, B3 occ) {
+    const B3 x = r & occ;   // x ^ (x - 1) is all ones if there is no man
+    return mk(r.a & (x.a ^ (x.a - 1)), x.a ? 0 : r.b & (x.b ^ (x.b - 1)), (x.a | x.b) ? 0 : r.c & (x.c ^ (x.c - 1)));
 }
+HD B3 slideDown(B3 r, B3 occ) {
+    const B3 x = r & occ;
+    return mk((x.b | x.c) ? 0 : r.a & (~0u << msb(x.a | 1)), x.c ? 0 : r.b & (~0u << msb(x.b | 1)), r.c & (~0u << msb(x.c | 1)));
+}
+HD B3 slide(const Tables& T, int d, int s, B3 occ) { return d < 4 ? slideUp(T.ray[d][s], occ) : slideDown(T.ray[d][s], occ); }
+HD B3 only(B3 x, bool f) { const u32 m = f ? ~0u : 0u; return mk(x.a & m, x.b & m, x.c & m); }
 HD B3 rookAtt(const Tables& T, int s, B3 o) { return slide(T, 0, s, o) | slide(T, 1, s, o) | slide(T, 4, s, o) | slide(T, 5, s, o); }
 HD B3 bishopAtt(const Tables& T, int s, B3 o) { return slide(T, 2, s, o) | slide(T, 3, s, o) | slide(T, 6, s, o) | slide(T, 7, s, o); }
-HD B3 rookRays(const Tables& T, int s) { return T.ray[0][s] | T.ray[1][s] | T.ray[4][s] | T.ray[5][s]; }
-HD B3 bishopRays(const Tables& T, int s) { return T.ray[2][s] | T.ray[3][s] | T.ray[6][s] | T.ray[7][s]; }
+HD B3 rookRays(const Tables& T, int s) { return T.rookRay[s]; }
+HD B3 bishopRays(const Tables& T, int s) { return T.bishRay[s]; }
 HD int fwd(int side) { return side == Atk ? 5 : 1; }  // the attacker moves towards lower ranks
 
+// One way for all kinds: lanes with different men do the same work.
 HD B3 attacksFrom(const Tables& T, int side, int p, int s, B3 occ) {
-    int g = grp(p);
-    B3 r = zero3();
-    if (g == Lance) return slide(T, fwd(side), s, occ);
-    if (g != Bishop && g != Rook) r = T.step[side][sidx(g)][s];
-    if (raw(p) == Bishop) r = r | bishopAtt(T, s, occ);
-    else if (raw(p) == Rook) r = r | rookAtt(T, s, occ);
+    const int q = raw(p), g = grp(p);
+    const bool lance = p == Lance, far = q >= Bishop;
+    B3 r = only(T.step[side][far || lance ? 4 : sidx(g)][s], !lance && !(far && g != King));
+    if (far || lance) {
+        const int o = q == Bishop ? 2 : 0, f = fwd(side);
+        r = r | only(slideUp(T.ray[o][s], occ), far) | only(slideUp(T.ray[o + 1][s], occ), far || f == 1) |
+            only(slideDown(T.ray[o + 4][s], occ), far) | only(slideDown(T.ray[o + 5][s], occ), far || f == 5);
+    }
     return r;
 }
 // The full range with every other man removed.
@@ -322,17 +325,31 @@ template<class V> HD B3 attackers(const Tables& T, const V& v, int t, int by, B3
            (T.step[o][2][t] & v.men(by, Silver)) | (T.step[o][3][t] & v.men(by, Gold)) |
            (T.step[o][4][t] & v.men(by, King));
     B3 R = v.men(by, Rook), B = v.men(by, Bishop), L = v.men(by, Lance);
-    if (any(rookRays(T, t) & R)) r = r | (rookAtt(T, t, occ) & R);
-    if (any(bishopRays(T, t) & B)) r = r | (bishopAtt(T, t, occ) & B);
-    if (any(T.ray[fwd(o)][t] & L)) r = r | (slide(T, fwd(o), t, occ) & L);
+    // The few sliders that look at the square, one by one: is anything between?
+    B3 c = (T.rookRay[t] & R) | (T.bishRay[t] & B) | (T.ray[fwd(o)][t] & L);
+    while (any(c)) {
+        const int s = pop(c), d = T.dirOf[t][s];
+        const B3 q = sqb(s);
+        if (!any(andn(andn(T.ray[d][t], T.ray[d][s]), q) & occ)) r = r | q;
+    }
     return r;
 }
-// Is the defending king, now in check, without a legal reply?
-template<class V> HD bool mated(const Tables& T, const V& v, u32 dhand) {
+// With a single check (from ch): would the king be open to a slider if this man left its square? A reply
+// takes the checker or stands between, on another line, so a man like this never has one.
+template<class V> HD bool pinned(const Tables& T, const V& v, int k, int s, B3 occ, B3 ch) {
+    const int d = T.dirOf[k][s];
+    if (d == 8) return false;
+    B3 sl = v.men(Atk, (d & 2) ? Bishop : Rook);
+    if (d == 1) sl = sl | v.men(Atk, Lance);
+    if (!any(T.ray[d][s] & sl)) return false;
+    return any(andn(slide(T, d, k, andn(occ, sqb(s))) & sl, ch));   // the checker itself may stand before the man
+}
+// Is the defending king, now in check, without a legal reply? flightsDone: it has no square to go to.
+template<class V> HD bool mated(const Tables& T, const V& v, u32 dhand, bool flightsDone = false) {
     const int k = v.b.king;
     const B3 occ = v.occ(), kb = sqb(k), kingless = andn(occ, kb);
     B3 f = andn(T.step[0][4][k], v.own(Def));
-    while (any(f)) if (!any(attackers(T, v, pop(f), Atk, kingless))) return false;
+    if (!flightsDone) while (any(f)) if (!any(attackers(T, v, pop(f), Atk, kingless))) return false;
     B3 ch = attackers(T, v, k, Atk, occ);
     if (cnt(ch) != 1) return any(ch);
     const int c = first(ch);
@@ -352,7 +369,7 @@ template<class V> HD bool mated(const Tables& T, const V& v, u32 dhand) {
         B3 src = andn(attackers(T, v, t, Def, occ), kb);
         while (any(src)) {
             int s = pop(src);
-            if (!any(andn(attackers(T, v, k, Atk, andn(occ, sqb(s)) | sqb(t)), sqb(t)))) return false;
+            if (!pinned(T, v, k, s, occ, ch)) return false;
         }
     }
     return true;
@@ -490,6 +507,7 @@ struct Hot {
     Val ret;                      // value of the node just finished
     B3 ctl;
     int query;                    // number of the figure, -1 if idle
+    int pawnMate;                 // mate by a pawn drop is legal (ufz=allow)
     u16 path[256];                // how many nodes of the path have this low byte
     u8 list[84];
     u16 cand[MaxGen];
@@ -588,9 +606,8 @@ HDN bool symmetric(const Bd& b) {
     return true;
 }
 
-// Heavy = false leaves out the tactical and main passes: a smaller program for the many
-// questions that end within the first 16,384 nodes.
-template<class P, bool Heavy = true> struct Search {
+// Direct1: a program for the first pass alone, smaller and faster than the one for all passes.
+template<class P, bool Direct1 = false> struct Search {
     const Tables& T;
     Hot& h;
     Slow& g;
@@ -651,7 +668,10 @@ template<class P, bool Heavy = true> struct Search {
             if (any(slide(T, d, first(f), occ) & sl)) disc = disc | f;
         }
         disc = or3(disc);
-        const B3 br = bishopAtt(T, k, occ), rr = rookAtt(T, k, occ), nb = T.step[0][4][k];
+        B3 one = zero3();   // a lane for each direction from the king
+        if (P::W > 1 && par.lane() < 8) one = slide(T, par.lane(), k, occ);
+        const bool diag = (par.lane() & 2) != 0;
+        const B3 br = P::W > 1 ? or3(only(one, diag)) : bishopAtt(T, k, occ), rr = P::W > 1 ? or3(only(one, !diag)) : rookAtt(T, k, occ), nb = T.step[0][4][k];
         int n = 0;
         const int tasks = men + 7;
         for (int c = 0; c < tasks; c += P::W) {
@@ -675,7 +695,7 @@ template<class P, bool Heavy = true> struct Search {
                     norm = andn(target(p, k, occ, br, rr, nb), occ) & T.valid[Atk][vidx(p)];
                     if (p == Pawn && any(norm)) {
                         int t = first(norm);
-                        if (any(b.pc[Atk][Pawn] & T.file[fileOf(t)]) || mated(T, After(b, mvDrop(Pawn, t)), b.hand[Def])) norm = zero3();
+                        if (any(b.pc[Atk][Pawn] & T.file[fileOf(t)]) || (!h.pawnMate && mated(T, After(b, mvDrop(Pawn, t)), b.hand[Def]))) norm = zero3();
                     }
                 }
             }
@@ -735,7 +755,7 @@ template<class P, bool Heavy = true> struct Search {
                     B3 u = andn(attackers(T, v, t, Def, b.occ), sqb(k));
                     while (any(u)) {
                         int s = pop(u), p = b.cell[s] & 15;
-                        if (any(andn(attackers(T, v, k, Atk, andn(b.occ, sqb(s)) | sqb(t)), sqb(t)))) continue;
+                        if (pinned(T, v, k, s, b.occ, ch)) continue;
                         src = src | sqb(s);
                         count += (promotable(p) && (s >= 54 || t >= 54)) + has(T.valid[Def][vidx(p)], t);
                     }
@@ -891,9 +911,8 @@ template<class P, bool Heavy = true> struct Search {
     }
     // The pass has ended. True if the question goes on with another one, which
     // needs the root position back in h.b first.
-    HD int pass() const { return Heavy ? h.pass : Direct; }
+    HD int pass() const { return Direct1 ? Direct : h.pass; }
     HD int nextPass() const {
-        if (!Heavy) return -1;
         if (h.pass == Direct && (h.result == RNodes || h.result == ROpen) && h.nodes < h.budget) return Tactical;
         if (h.pass == Tactical && (h.result == RWide || (h.result == RNodes && h.nodes < h.budget))) return Main;
         return -1;
@@ -923,7 +942,7 @@ template<class P, bool Heavy = true> struct Search {
         const bool atk = side == Atk;
         if (ply >= MaxPly) { stopAll(RDepth); return; }
         if (h.nodes >= h.limit) { stopAll(RNodes); return; }
-        const int pass = Heavy ? h.pass : Direct;
+        const int pass = this->pass();
         if (pass == Tactical && h.nodes + 1 == h.assess && mx32(h.maxPly, ply) < 45) {
             par.sync();
             if (par.lane() == 0) { ++h.nodes; if (ply > h.maxPly) h.maxPly = ply; }
@@ -1134,7 +1153,7 @@ template<class P, bool Heavy = true> struct Search {
             bool ok = false;
             if (i < n) {
                 const u32 m = g.k.mv[base + i];
-                ok = !(mDrop(m) && mBefore(m) == Pawn) && !any(uncovered(flights, m));
+                ok = (h.pawnMate || !(mDrop(m) && mBefore(m) == Pawn)) && !any(uncovered(flights, m));
                 // A distant single check can be blocked by any of these drops.
                 if (ok && blockers && T.dirOf[k][mTo(m)] != 8 && !has(T.step[0][4][k], mTo(m)) &&
                     (mDrop(m) || T.dirOf[k][mFrom(m)] == 8)) ok = false;
@@ -1144,6 +1163,22 @@ template<class P, bool Heavy = true> struct Search {
             nc += popc(bits);
         }
         par.sync();
+        if (P::W == 32) {   // most often one or two checks are left: four at a time, a lane for each square around the king
+            for (int c = 0; c < nc; c += 4) {
+                const int i = c + (par.lane() >> 3), d = par.lane() & 7, j = par.lane();
+                bool free = false;
+                if (i < nc && any(T.ray[d][k])) {
+                    const int t = k + dstep(d);
+                    const After v(h.b, g.k.mv[base + h.cand[i]]);
+                    free = !has(v.own(Def), t) && !any(attackers(T, v, t, Atk, andn(v.occ(), sqb(k))));
+                }
+                const u32 open = par.ballot(free);
+                const bool ok = j < 4 && c + j < nc && !((open >> (8 * j)) & 255) && mated(T, After(h.b, g.k.mv[base + h.cand[c + j]]), dh, true);
+                const u32 bits = par.ballot(ok);
+                if (bits) return h.cand[c + ctz(bits)];
+            }
+            return -1;
+        }
         for (int c = 0; c < nc; c += P::W) {
             const int i = c + par.lane();
             const bool ok = i < nc && mated(T, After(h.b, g.k.mv[base + h.cand[i]]), dh);
@@ -1194,7 +1229,7 @@ template<class P, bool Heavy = true> struct Search {
         const int base = g.fr[ply].base, n = g.fr[ply].n;
         // Nothing behind the first open drop is visible.
         u32 firstDrop = ~0u;
-        const int pass = Heavy ? h.pass : Direct;
+        const int pass = this->pass();
         // Only a proved win can end an attacking node without a look at the other checks.
         const int follow = pass == Direct ? -1 : g.fr[ply].preferred;
         if (!atk && pass != Main)
@@ -1323,7 +1358,7 @@ template<class P, bool Heavy = true> struct Search {
         const Frame& f = g.fr[ply];
         Val v = h.ret;
         --h.path[f.key & 255];
-        if (Heavy && f.context && !v.pn) g.hints.slots[f.context >> (pass() == Tactical ? 48 : 47)] = (f.context << 16) | v.best;
+        if (!Direct1 && f.context && !v.pn) g.hints.slots[f.context >> (pass() == Tactical ? 48 : 47)] = (f.context << 16) | v.best;
         save(pass() == Main && v.pn && v.dn ? estimate_key(f.key, v.hand) : f.key, v, ply, h.nodes - f.begin);
         h.top = f.base;
         if (h.result != RNone) { h.mode = MDone; return; }
