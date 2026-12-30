@@ -1,21 +1,22 @@
-// Is there another solution (hasYozume of toki-batch), asked with nothing but "is it mate?".
+// Is there another solution (hasYozume of toki-batch)?
 //
-// Toki finds the shortest mate first and then asks at every node of the main line whether a wrong check
-// mates too. Here nobody knows the shortest mate. So this follows the checks that are the only ones to
-// mate, looks at every reply, and keeps bounds of the length: a reply that is certainly shorter than
-// another one is not in the main line. What can be said for every line that may be the main one is
-// certain; anything else is "open" and needs toki-batch. It runs on the host and hands out questions.
+// The host's part of Session::line, walk_region and find_yozume (src/tsume) with rulef=tsume: the
+// shortest mate, every position reached from the root by correct checks and longest effective replies,
+// the main line among them, and at its positions whether a wrong check mates too. It only decides what
+// to ask. The questions are small, independent of each other and go to the card (length.h, search.h).
+// They are looked at in waves, so the outcome does not depend on the order of the answers.
 #pragma once
-#include "search.h"
+#include "length.h"
+#include <algorithm>
 #include <map>
 #include <memory>
+#include <string>
 #include <tuple>
 #include <vector>
 
 struct Yozume {
     enum State { No = 0, Yes = 1, Open = 2 };
-    struct Ask { int id; Bd b; u32 nodes; };     // the defender is to move in b
-    static const int Far = 1 << 20;
+    struct Ask { int id, kind, turn, lo, hi; Bd b; u32 nodes; };   // kind, lo, hi: as in length.h
 
     // What the lanes of the card use to list moves, for one thread of the host.
     struct Moves {
@@ -25,197 +26,209 @@ struct Yozume {
             h->b = b; h->pawnMate = 0;
             u32 need; B3 ctl;
             const int n = side == Atk ? s.checks(0) : s.evasions(0, need, ctl);
-            return std::vector<u32>(g->k.mv, g->k.mv + n);
+            std::vector<u32> v(g->k.mv, g->k.mv + n);
+            if (side == Def) std::stable_partition(v.begin(), v.end(), [](u32 m) { return !mDrop(m); });
+            return v;
         }
     };
 
-    // budgets: of a question, one round after the other. most: questions for one figure.
-    Yozume(Moves& m, const Bd& root, std::vector<u32> budgets, int most) : M(m), budgets(std::move(budgets)), most(most) { attack(root); }
-
+    // lengths: limit of a question about the length. budgets: of a question whether a wrong check mates,
+    // one round after the other. most: questions for one figure. other: look for other solutions, too.
+    Yozume(Moves& m, const Bd& root, u32 lengths, std::vector<u32> budgets, int most, bool other)
+        : M(m), lengths(lengths), budgets(std::move(budgets)), most(most), other(other) {
+        phase = Root; ask(KLength, root, Atk, 1, MaxLen, lengths); this->root = root;
+    }
     std::vector<Ask> asks;    // to be answered; the caller takes them away
     int questions = 0;
+    int length = -1;          // plies of the shortest mate, -1 if not known
     bool done() const { return over; }
     int state() const { return result; }
 
-    // result: RMate, RNoMate or anything else for undecided. The answers may come in any order: they are
-    // looked at when all of them are there, so the outcome does not depend on it.
-    void answer(int id, int r) {
-        checks[id].result = r == RMate ? 1 : r == RNoMate ? 0 : 2;
+    // result: RMate, RNoMate or anything else for undecided. len: the length found.
+    void answer(int id, int r, int len) {
+        got[id] = r == RMate ? 1 : r == RNoMate ? 0 : 2;
+        if (phase == Root) length = r == RMate ? len : -1;
         if (--waiting) return;
-        std::vector<int> now; now.swap(asked);
-        for (int n : now) round(n);
-        memo.assign(node.size(), Value()); known.assign(node.size(), 0);
-        if (value(0).state != Open) { result = memo[0].state; over = true; }   // no need to go on
-        start();
-    }
-    // After the constructor: a figure with nothing to ask is judged at once.
-    void start() {
-        while (!over && !waiting) {
-            std::vector<int> now; now.swap(todo);
-            for (int n : now) ask(n);
-            if (!waiting && todo.empty()) judge();
-        }
+        if (questions > most) { finish(Open); return; }
+        step();
     }
 
 private:
-    struct Check { int node; u32 move; signed char result; bool quiet; };   // result: 1 mate, 0 no mate, 2 undecided, -1 not asked
-    struct Reply { int node; bool between; };
-    struct Node {                      // the attacker is to move, and it is mate
-        Bd b; int from, count;         // its checks
-        int round = 0;
-        bool one = false;              // mate in one
-        bool closed = false;           // everything is known
-        bool open = false;             // some check is undecided
-        int only = -1;                 // the only check that mates
-        int mates = 0;
-        bool flaw = false, twins = false, quick = false;
-        std::vector<Reply> replies;    // after the only check
-    };
-    struct Value { int lo, hi, state; };
+    enum Phase { Root, Walk, Blocks, Wrong };
+    struct Edge { u32 move; int to; };
+    struct Node { Bd b; int side, plies; bool amari = false, clean = false, main = false; std::vector<Edge> edges; std::vector<u32> moves; std::vector<int> asked; };
+    struct Item { int node; u32 move; Bd b; int id; };
 
-    Moves& M; std::vector<u32> budgets; int most;
-    std::vector<Node> node; std::vector<Check> checks; std::vector<int> todo, asked;   // nodes to ask about, nodes asked about
-    int waiting = 0;
-    std::map<std::tuple<u64, u32, u32>, int> seen;
-    bool over = false, full = false; int result = Open;
+    Moves& M; u32 lengths; std::vector<u32> budgets; int most; bool other;
+    Bd root; Phase phase; bool over = false; int result = Open, waiting = 0;
+    std::vector<signed char> got;
+    std::vector<Node> node; size_t from = 0, to = 0;      // the nodes of this wave
+    std::map<std::tuple<u64, u32, u32, int>, int> known;
+    std::vector<Item> left; size_t round = 0; bool drops = false;
 
-    static bool same(const Bd& a, const Bd& b) { return !memcmp(a.cell, b.cell, sizeof a.cell) && a.hand[0] == b.hand[0] && a.hand[1] == b.hand[1]; }
+    void finish(int s) { result = s; over = true; asks.clear(); }
     Bd after(Bd b, int side, u32 m) const { play(M.T, b, side, m); return b; }
-    int attack(const Bd b) {
-        const auto key = std::make_tuple(b.key, b.hand[Atk], b.hand[Def]);
-        const auto it = seen.find(key);
-        if (it != seen.end() && same(node[it->second].b, b)) return it->second;
+    int ask(int kind, const Bd& b, int turn, int lo, int hi, u32 nodes) {
+        const int id = (int)got.size();
+        got.push_back(2); ++waiting; ++questions;
+        asks.push_back({id, kind, turn, lo, hi, b, nodes});
+        return id;
+    }
+    int enter(const Bd& b, int side, int plies) {
+        const auto key = std::make_tuple(side == Atk ? b.key : b.key ^ SideKey, b.hand[Atk], b.hand[Def], plies);
+        const auto it = known.find(key);
+        if (it != known.end()) return it->second;
         const int n = (int)node.size();
-        seen[key] = n;
-        node.emplace_back();
-        Node& a = node.back();
-        a.b = b; a.from = (int)checks.size();
-        for (u32 m : M.list(b, Atk)) {
-            Check c; c.node = n; c.move = m; c.result = -1; c.quiet = false;
-            const Bd d = after(b, Atk, m);
-            const std::vector<u32> r = M.list(d, Def);
-            if (r.empty()) { c.result = 1; a.one = true; }
-            for (u32 x : r) if (!blocks(b, m, x)) c.quiet = true;
-            checks.push_back(c);
-        }
-        a.count = (int)checks.size() - a.from;
-        if (a.one && n) a.closed = true;       // the last check: nothing counts here
-        else if (a.one) last(a);
-        else todo.push_back(n);
+        known[key] = n; node.emplace_back(); node[n].b = b; node[n].side = side; node[n].plies = plies;
         return n;
     }
-    // A reply that stands between: it may be futile, and then it does not count.
-    static bool blocks(const Bd& b, u32 check, u32 reply) { return mBefore(reply) != King && mTo(reply) != mTo(check) && (mDrop(reply) || !mCap(reply)); }
 
-    // A mate in one move: only one man may do it.
-    void last(Node& a) {
-        a.closed = true;
-        std::vector<u32> m;
-        for (int i = 0; i < a.count; ++i) {
-            const Check& c = checks[a.from + i];
-            if (c.result == 1) m.push_back(c.move);
-            else if (!c.quiet) a.open = true;   // mate too if the replies are all futile
+    // Goes on until there is something to ask.
+    void step() {
+        while (!over && !waiting) {
+            if (phase == Root) {
+                if (length < 0) { finish(Open); return; }
+                if (!other) { finish(No); return; }
+                enter(root, Atk, length); from = 0; to = 1;
+                open(); phase = Walk;
+            } else if (phase == Walk) { if (!settle()) return; phase = Blocks; }
+            else if (phase == Blocks) {
+                if (!close()) return;
+                from = to; to = node.size();
+                if (from == to) { judge(); phase = Wrong; } else { open(); phase = Walk; }
+            } else rest();
         }
-        for (u32 x : m) if (mDrop(x) != mDrop(m[0]) || mFrom(x) != mFrom(m[0])) a.flaw = true;
     }
-    void ask(int n) {
-        Node& a = node[n];
-        if (questions + a.count > most) { full = a.closed = a.open = true; return; }
-        a.closed = false;
-        bool any = false;
-        for (int i = 0; i < a.count; ++i) {
-            Check& c = checks[a.from + i];
-            if (c.result == 0 || c.result == 1) continue;
-            asks.push_back({a.from + i, after(a.b, Atk, c.move), budgets[a.round]});
-            ++questions; any = true; ++waiting;
-        }
-        if (any) asked.push_back(n); else round(n);
-    }
-    static int sign(int v) { return (v > 0) - (v < 0); }
-    // The mating checks may be one move for the rules: promoted or not, or a line piece dropped from
-    // further away. That takes the lengths, so it is not decided here.
-    bool twin(const Node& a, const std::vector<u32>& m) const {
-        const u32 x = m[0];
-        if (m.size() == 2 && !mDrop(x) && !mDrop(m[1]) && mFrom(x) == mFrom(m[1]) && mTo(x) == mTo(m[1])) return true;
-        const int k = a.b.king, p = mBefore(x);
-        if (!mDrop(x) || (p != Lance && p != Bishop && p != Rook)) return false;
-        for (u32 y : m) if (!mDrop(y) || mBefore(y) != p || sign(mTo(y) % 9 - k % 9) != sign(mTo(x) % 9 - k % 9) || sign(mTo(y) / 9 - k / 9) != sign(mTo(x) / 9 - k / 9)) return false;
-        return true;
-    }
-    // All answers of a round are there.
-    void round(int n) {
-        Node& a = node[n];
-        std::vector<u32> m; int left = 0;
-        bool quick = false;     // some mating check might be the last one, all replies being futile
-        for (int i = 0; i < a.count; ++i) {
-            const Check& c = checks[a.from + i];
-            if (c.result == 1) { m.push_back(c.move); a.only = a.from + i; quick |= !c.quiet; } else if (c.result) ++left, quick |= !c.quiet;
-        }
-        a.mates = (int)m.size(); a.quick = quick;
-        a.flaw = m.size() > 1 && !twin(a, m);
-        a.closed = true; a.open = left > 0; a.twins = m.size() > 1 && !a.flaw;
-        if (m.size() != 1) { a.only = -1; return; }
-        if (!a.replies.empty()) return;
-        const Check c = checks[a.only];
-        std::vector<Reply> r;
-        const Bd before = node[n].b, d = after(before, Atk, c.move);
-        for (u32 x : M.list(d, Def)) r.push_back({attack(after(d, Def, x)), blocks(before, c.move, x)});
-        node[n].replies = std::move(r);
-    }
-
-    // ---- what is certain so far
-    std::vector<Value> memo; std::vector<char> known;
-    Value value(int n) {
-        if (known[n]) return memo[n];
-        const Node& a = node[n];
-        Value v{1, Far, Open};
-        if (a.one) v = {1, 1, n ? No : a.flaw ? Yes : a.open ? Open : No};
-        else if (a.closed && a.mates) {
-            v.lo = a.quick ? 1 : 3;
-            if (a.flaw) v.state = v.lo >= 3 ? Yes : Open;
-            else if (!a.twins) {
-                int lo = 0, hi = 0; bool real = false;
-                std::vector<Value> r;
-                for (const Reply& x : a.replies) {
-                    r.push_back(value(x.node));
-                    if (!x.between) { real = true; lo = lo > r.back().lo ? lo : r.back().lo; }
-                    hi = hi > r.back().hi ? hi : r.back().hi;
-                }
-                int no = 0, yes = 0, may = 0;
-                for (size_t i = 0; i < r.size(); ++i) if (r[i].hi >= lo) { ++may; no += r[i].state == No; yes += r[i].state == Yes; }
-                v.lo = real ? lo + 2 : 1; v.hi = mn(Far, hi + 2);
-                v.state = no == may ? No : yes == may && real ? Yes : Open;
-                // If an undecided check mates too, that is another solution by itself. So only a "no" is lost.
-                if (a.open) { v.lo = mn(v.lo, a.quick ? 1 : 3); if (v.state == No || v.lo < 3) v.state = Open; }
+    // One side of each equality is known from the length of the node: which checks keep it, and which
+    // replies last that long?
+    void open() {
+        for (size_t i = from; i < to; ++i) {
+            Node& a = node[i];
+            if (!a.plies) continue;
+            const Bd b = a.b; const int side = a.side, plies = a.plies;
+            a.moves = M.list(b, side);
+            a.asked.assign(a.moves.size(), -1);
+            if (a.moves.size() == 1) { a.asked[0] = -2; continue; }        // -2: correct
+            for (size_t k = 0; k < a.moves.size(); ++k) {
+                const Bd c = after(b, side, a.moves[k]);
+                int& id = node[i].asked[k];
+                if (side == Atk) {
+                    const std::vector<u32> r = M.list(c, Def);
+                    if (r.empty()) id = -2;
+                    else if (plies > 1 || mDrop(r[0])) id = ask(KLength, c, Def, plies - 1, plies - 1, lengths);
+                } else if (plies < 4) id = -2;
+                else id = ask(KLength, c, Atk, plies - 3, plies - 3, lengths);
             }
         }
-        known[n] = 1; memo[n] = v;
-        return v;
     }
-    // Undecided checks that matter for the result get the next budget. False if there are none.
-    bool more(int n, std::vector<char>& been) {
-        if (been[n]) return false;
-        been[n] = 1;
-        Node& a = node[n];
-        if (a.one || a.flaw || a.twins || value(n).state != Open) return false;
-        bool any = false;
-        if (a.open && a.round + 1 < (int)budgets.size()) { ++a.round; todo.push_back(n); any = true; }
-        // One reply with another solution and one without, and both may be the main line: no use.
-        int lo = 0, yes = 0, no = 0;
-        for (const Reply& x : a.replies) if (!x.between) lo = lo > value(x.node).lo ? lo : value(x.node).lo;
-        for (const Reply& x : a.replies) { const Value v = value(x.node); if (v.hi >= lo && !x.between) yes += v.state == Yes, no += v.state == No; }
-        if (yes && no) return any;
-        for (const Reply& x : a.replies) if (value(x.node).hi >= lo) any |= more(x.node, been);
-        return any;
-    }
-    // Everything asked is answered.
-    void judge() {
-        memo.assign(node.size(), Value()); known.assign(node.size(), 0);
-        result = value(0).state;
-        if (result == Open && !full) {
-            std::vector<char> been(node.size());
-            if (more(0, been)) return;
+    bool settle() {
+        for (size_t i = from; i < to; ++i) {
+            const int side = node[i].side; const Bd b = node[i].b;
+            std::vector<std::pair<int, int>> squares;
+            for (size_t k = 0; k < node[i].moves.size(); ++k) {
+                int& id = node[i].asked[k]; const u32 m = node[i].moves[k];
+                if (id >= 0) {
+                    if (got[id] == 2) { finish(Open); return false; }
+                    id = (got[id] == 1) == (side == Atk) ? -2 : -1;
+                }
+                if (id == -2 && side == Def && mDrop(m) && node[i].moves.size() > 1) {   // unless it is futile
+                    int q = -1;
+                    for (auto& x : squares) if (x.first == mTo(m)) q = x.second;
+                    if (q < 0) squares.push_back({mTo(m), q = ask(KUseless, b, Def, mTo(m), node[i].plies, lengths)});
+                    node[i].asked[k] = q;
+                }
+            }
         }
-        over = true;
+        return true;
+    }
+    bool close() {
+        for (size_t i = from; i < to; ++i) {
+            const int side = node[i].side, plies = node[i].plies; const Bd b = node[i].b;
+            std::vector<Edge> e;
+            for (size_t k = 0; k < node[i].moves.size(); ++k) {
+                const int id = node[i].asked[k];
+                if (id >= 0 && got[id] == 2) { finish(Open); return false; }
+                if (id == -2 || (id >= 0 && got[id] == 0)) { const int n = enter(after(b, side, node[i].moves[k]), side ^ 1, plies - 1); e.push_back({node[i].moves[k], n}); }
+            }
+            if (plies && e.empty()) { finish(Open); return false; }
+            node[i].edges = std::move(e);
+        }
+        return true;
+    }
+
+    // An equally long defence that leaves the attacker a piece is only a variation, unless all do.
+    bool candidate(const Node& n, const Edge& x) const { return n.side == Atk || n.amari || !node[x.to].amari; }
+    void judge() {
+        // Waves are in order of the length.
+        for (size_t i = node.size(); i-- > 0;) {
+            Node& n = node[i];
+            if (n.edges.empty()) { n.amari = n.b.hand[Atk] != 0; n.clean = !n.amari; continue; }
+            const bool all = n.side == Def;
+            n.amari = all;
+            for (const Edge& x : n.edges) if (node[x.to].amari != all) n.amari = !all;
+            n.clean = all;
+            for (const Edge& x : n.edges) if (candidate(n, x) && node[x.to].clean != all) n.clean = !all;
+        }
+        node[0].main = true;
+        for (size_t i = 0; i < node.size(); ++i) if (node[i].main) for (const Edge& x : node[i].edges) if (candidate(node[i], x)) node[x.to].main = true;
+        // First what is known already.
+        for (const Node& n : node) if (counts(n) && n.edges.size() > 1) {
+            const int t = tie(n);
+            if (t == Flaw) { finish(Yes); return; }
+            drops |= t == Drops;
+        }
+        std::map<std::tuple<u64, u32>, char> seen;
+        for (size_t i = 0; i < node.size(); ++i) {
+            const Node& n = node[i];
+            if (!counts(n) || n.plies < 3) continue;
+            for (u32 m : n.moves.empty() ? M.list(n.b, Atk) : n.moves) {
+                bool correct = false;
+                for (const Edge& x : n.edges) correct |= x.move == m;
+                if (correct) continue;
+                const Bd c = after(n.b, Atk, m);
+                if (seen.emplace(std::make_tuple(c.key, c.hand[Atk]), 1).second) left.push_back({(int)i, m, c, -1});
+            }
+        }
+        for (Item& x : left) x.id = ask(KProve, x.b, Def, 0, 0, budgets[0]);
+    }
+    // Every wrong check gets a few nodes, and those left open get more in the next round.
+    void rest() {
+        std::vector<Item> open;
+        for (const Item& x : left) {
+            if (got[x.id] == 1) { finish(Yes); return; }
+            if (got[x.id] == 2) open.push_back(x);
+        }
+        left = std::move(open);
+        if (left.empty() || ++round >= budgets.size()) { finish(left.empty() && !drops ? No : Open); return; }
+        for (Item& x : left) x.id = ask(KProve, x.b, Def, 0, 0, budgets[round]);
+    }
+
+    // ---- src/tsume/flaws.cpp: several checks are correct. Do they count as one move?
+    enum { Excused, Flaw, Drops };
+    bool counts(const Node& n) const { return n.main && n.side == Atk && (n.plies >= 3 || node[0].plies == 1); }
+    static int sign(int v) { return (v > 0) - (v < 0); }
+    int tie(const Node& n) const {
+        const auto& x = n.edges; const u32 a = x[0].move;
+        bool drop = true, man = !mDrop(a);
+        for (const Edge& e : x) { drop &= mDrop(e.move) && mBefore(e.move) == mBefore(a); man &= !mDrop(e.move) && mFrom(e.move) == mFrom(a); }
+        if (n.plies == 1) return drop || man ? Excused : Flaw;
+        if (drop) {
+            const int p = mBefore(a), k = n.b.king;
+            if (p != Lance && p != Bishop && p != Rook) return Flaw;
+            for (const Edge& e : x) if (sign(mTo(e.move) % 9 - k % 9) != sign(mTo(a) % 9 - k % 9) || sign(mTo(e.move) / 9 - k / 9) != sign(mTo(a) / 9 - k / 9)) return Flaw;
+            return Drops;
+        }
+        if (x.size() != 2 || !man || mTo(a) != mTo(x[1].move)) return Flaw;
+        // Promoted or not, the same replies must take the piece at once.
+        std::vector<u32> r[2];
+        for (int i : {0, 1}) {
+            const Node& c = node[x[i].to];
+            for (const Edge& d : c.edges) if (candidate(c, d)) {
+                if (mDrop(d.move) || mTo(d.move) != mTo(a)) return Flaw;
+                r[i].push_back(d.move & 32767);
+            }
+            std::sort(r[i].begin(), r[i].end());
+        }
+        return !r[0].empty() && r[0] == r[1] ? Excused : Flaw;
     }
 };

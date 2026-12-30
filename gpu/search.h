@@ -508,6 +508,7 @@ struct Hot {
     B3 ctl;
     int query;                    // number of the figure, -1 if idle
     int pawnMate;                 // mate by a pawn drop is legal (ufz=allow)
+    int kind, qlo, qhi, flag;     // for length.h
     u16 path[256];                // how many nodes of the path have this low byte
     u8 list[84];
     u16 cand[MaxGen];
