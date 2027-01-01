@@ -281,7 +281,7 @@ static std::string together(const Fig& f, Extra& e, bool grouped) {
     if (e.rule == 0 || e.post == 0 || f.pawnMate) return "hasYozume, inert and screen need rulef tsume and post MinLength, without ufz";
     return grouped ? "hasYozume, inert and screen cannot be asked in a group" : "";
 }
-struct Item { int ask = -1; std::string id; bool json; std::string bad; Fig fig; bool yozume; Extra e; u32 reply = 0, limit = 0; Bd before; };   // reply: that of the question, before: the position it was played in   // yozume: more than mate or not
+struct Item { int ask = -1; std::string id; bool json; std::string bad; Fig fig; bool yozume; Extra e; u32 reply = 0, limit = 0; std::unique_ptr<Bd> before; };   // reply: that of the question, before: the position it was played in   // yozume: more than mate or not
 struct Job;
 static std::string quoted(const std::string& t) {
     std::string r;
@@ -311,21 +311,36 @@ struct Batch { std::vector<Item> items; bool grouped, flush; Job* job = nullptr;
 struct Job { Item item; Res root; std::unique_ptr<Yozume> y; std::unique_ptr<Replies> r; unsigned long long nodes = 0; int out = 0, table = -1; bool told = false, begun = false; };
 
 // Reads ahead on its own thread, a limited number of groups.
+#ifdef _WIN32
+#define GETC _getc_nolock
+#else
+#define GETC getc_unlocked
+#endif
 struct Reader {
-    std::mutex m; std::condition_variable cv; std::deque<Batch> q; bool end = false, quick = false; int pawnMate = 0; Extra extra; u32 nodes = 0; Yozume::Moves* moves = nullptr;
-    void put(Batch&& b) { std::unique_lock<std::mutex> l(m); cv.wait(l, [&] { return q.size() < 200000; }); q.push_back(std::move(b)); cv.notify_all(); }
+    // lines: in q. taken: read so far, without the empty ones
+    std::mutex m; std::condition_variable cv; std::deque<Batch> q; bool end = false, quick = false, failed = false; size_t lines = 0; unsigned long long taken = 0; int pawnMate = 0; Extra extra; u32 nodes = 0; Yozume::Moves* moves = nullptr;
+    void put(Batch&& b) { std::unique_lock<std::mutex> l(m); cv.wait(l, [&] { return q.size() < 200000 && lines < 400000; }); lines += b.items.size(); q.push_back(std::move(b)); cv.notify_all(); }
     void run(FILE* f) {
-        static char line[8192];
+        static const size_t Longest = 1 << 16;
         Batch cur; cur.grouped = cur.flush = false; std::string last;
         auto close = [&] { if (!cur.items.empty()) { put(std::move(cur)); cur = Batch(); cur.grouped = cur.flush = false; } last.clear(); };
-        while (fgets(line, sizeof line, f)) {
-            std::string l = line;
-            while (!l.empty() && (l.back() == '\n' || l.back() == '\r')) l.pop_back();
+        // One whole line, at most Longest of it. False at the end.
+        bool cut = false, nul = false;
+        auto next = [&](std::string& l) {
+            l.clear(); cut = nul = false; int c;
+            while ((c = GETC(f)) != EOF && c != '\n') { if (!c) nul = true; if (l.size() < Longest) l += (char)c; else cut = true; }
+            while (!l.empty() && l.back() == '\r') l.pop_back();
+            return c != EOF || !l.empty();
+        };
+        std::string l;
+        while (next(l)) {
             if (l.empty()) { close(); Batch b; b.grouped = false; b.flush = true; put(std::move(b)); continue; }
+            ++taken;
             Item x; x.json = l[0] == '{';
             std::string sfen, group, reply; bool asksReply = false;
             memset(&x.fig, 0, sizeof x.fig); x.fig.pawnMate = pawnMate; Extra e = extra;
-            if (x.json) {
+            if (cut || nul) { x.json = true; x.bad = cut ? "line too long" : "bad json"; }
+            else if (x.json) {
                 std::vector<std::pair<std::string, std::string>> all;
                 if (!fields(l, all)) x.bad = "bad json";
                 for (auto& a : all) {
@@ -344,7 +359,7 @@ struct Reader {
                 else if (x.fig.turn != Def) x.bad = "reply needs the defender to move";
                 else if (!(x.reply = Replies::find(*moves, x.fig.b, reply.c_str()))) x.bad = "not a legal reply";
                 else {   // the first question: after the old reply
-                    x.before = x.fig.b; play(T, x.fig.b, Def, x.reply); x.fig.turn = Atk;
+                    x.before.reset(new Bd(x.fig.b)); play(T, x.fig.b, Def, x.reply); x.fig.turn = Atk;
                     x.limit = x.fig.nodes ? x.fig.nodes : nodes; x.fig.nodes = x.limit;
                 }
             }
@@ -368,7 +383,7 @@ struct Reader {
             if (group.empty()) close();
         }
         close();
-        std::unique_lock<std::mutex> l(m); end = true; cv.notify_all();
+        std::unique_lock<std::mutex> lock(m); failed = ferror(f) != 0; end = true; cv.notify_all();
     }
 };
 
@@ -405,10 +420,10 @@ int main(int argc, char** argv) {
     yNodes = mn(yNodes, nodes);
     while (!rounds.empty() && rounds.back() >= nodes) rounds.pop_back();
     rounds.push_back(nodes);
-    if (rounds.size() > 8) { fprintf(stderr, "too many rounds\n"); return 2; }
+    if (rounds.size() > 8 || Replies::ladder().size() > 8) { fprintf(stderr, "too many rounds\n"); return 2; }
     FILE* fi = in.empty() ? stdin : fopen(in.c_str(), "r");
-    FILE* fo = out.empty() ? stdout : fopen(out.c_str(), "w");
-    if (!fi || !fo) { fprintf(stderr, "cannot open a file\n"); return 2; }
+    if (!fi) { fprintf(stderr, "cannot open %s\n", in.c_str()); return 2; }
+    if (!out.empty() && in == out) { fprintf(stderr, "in and out are the same file\n"); return 2; }
     initTables(T);
     CK(cudaSetDeviceFlags(cudaDeviceScheduleBlockingSync));  // do not spin a CPU core
     CK(cudaGetDeviceProperties(&pr, 0));
@@ -423,6 +438,8 @@ int main(int argc, char** argv) {
     const size_t need = (size_t)slots * (sizeof(Slow) + sizeof(Hot) + (size_t)buckets * 64 + buckets / 8) + (size_t)ringQ * (sizeof(Fig) + sizeof(Res)) + ringG * (sizeof(Group) + 5) + (size_t)Load * (sizeof(Fig) + 4) + ringG * (sizeof(Group) + 4);
     fprintf(stderr, "toki-gpu %s, %s: %d searches, %.0f MB of %.0f MB free\n", COMMIT, pr.name, slots, need / 1e6, fr / 1e6);
     if (need + 200000000 > fr) { fprintf(stderr, "not enough memory: lower wps or buckets\n"); return 4; }
+    FILE* fo = out.empty() ? stdout : fopen(out.c_str(), "w");
+    if (!fo) { fprintf(stderr, "cannot open %s\n", out.c_str()); return 2; }
     Work w; memset(&w, 0, sizeof w);
     Tables* dT; Fig* dF; Group* dG; unsigned long long* dC;
     CK(cudaMalloc(&dT, sizeof T)); CK(cudaMemcpy(dT, &T, sizeof T, cudaMemcpyHostToDevice));
@@ -456,10 +473,12 @@ int main(int argc, char** argv) {
     Pieces pieces(ringQ);
     u64 came = 0, finished = 0; u32 seen = 0;
     bool flushing = false, end = false, lengths = false;
+    unsigned long long answered = 0;
+    auto flush = [&] { if (fflush(fo) || ferror(fo)) { fprintf(stderr, "cannot write the answers\n"); _Exit(6); } };
     static const char* reason[] = {"skipped", "", "", "nodes", "depth", "moves", "inconsistent proof", "open", "nodes"};
     // The answer to one figure. other: -1 if not asked for other solutions.
     auto tell = [&](const Item& it, const Res& x, int other, const Job* job) {
-        const int r = x.result;
+        const int r = x.result; ++answered;
         static const char* word[] = {"no", "yes", "open"};
         if (!it.json) { fprintf(fo, "%s\t%d\t%u\t%d", it.id.c_str(), r, x.nodes, x.depth); if (it.yozume) fprintf(fo, "\t%d\t%s", other < 0 ? -1 : job->y->length, other < 0 || !it.e.yozume ? "-" : word[other]); fprintf(fo, "\n"); return; }
         fprintf(fo, "{\"id\":%s", it.id.empty() ? "null" : it.id.c_str());
@@ -481,19 +500,21 @@ int main(int argc, char** argv) {
         }
         fprintf(fo, ",\"engine\":\"toki-gpu\"}\n");
     };
-    bool spare = false;   // nothing more to come and searches without work
+    bool spare = false;   // nothing more to come before these are answered, and searches without work
     auto tellReply = [&](const Item& it, char state, const char* next, u32 limit, unsigned long long spent, const Replies* r, int root) {
-        if (!it.json) { fprintf(fo, "%s\t%c\t%s\t%u\t%llu\n", it.id.c_str(), state, next, limit, spent); return; }
+        ++answered; const bool redo = r && r->redo;
+        if (!it.json) { fprintf(fo, "%s\t%c\t%s\t%u\t%llu\t%d\n", it.id.c_str(), state, next, limit, spent, redo); return; }
         fprintf(fo, "{\"id\":%s,\"answer\":\"%c\"", it.id.empty() ? "null" : it.id.c_str(), state);
         if (*next) fprintf(fo, ",\"next\":\"%s\"", next);
         fprintf(fo, ",\"limit\":%u,\"nodes\":%llu", limit, spent);
-        if (state == 'o') {   // of the questions with the most nodes: what more of them would not help
+        if (state == 'o') {
             int why = RNodes;
-            for (const auto& x : r->seen) if (x.nodes == limit && (x.result == RDepth || x.result == RArena)) why = x.result;
+            for (const auto& x : r->seen) if (x.result == RDepth || x.result == RArena || (x.result == ROpen && why == RNodes)) why = x.result;
             fprintf(fo, ",\"reason\":\"%s\"", reason[why]);
         }
+        if (redo) fprintf(fo, ",\"redo\":true");
         if (it.e.asked) {   // [reply, nodes allowed, outcome], "" for the position before any reply
-            auto one = [&](const char* m, u32 n, int k) { fprintf(fo, "[\"%s\",%u,\"%s\"]", m, n, k == RMate ? "mate" : k == RNoMate ? "nomate" : "open"); };
+            auto one = [&](const char* m, u32 n, int k) { fprintf(fo, "[\"%s\",%u,\"%s\"]", m, n, k == RMate ? "mate" : k == RNoMate ? "nomate" : k == RDepth || k == RArena ? reason[k] : "open"); };
             char old[6]; Replies::usi(it.reply, old);
             fprintf(fo, ",\"asked\":[");
             if (!r) one(old, limit, root);
@@ -508,7 +529,7 @@ int main(int argc, char** argv) {
         for (const Told& t : now) {
             Job& j = *t.job;
             if (j.item.reply) {
-                if (t.ask < 0) j.r.reset(new Replies(moves, j.item.before, j.item.reply, j.item.limit, j.root.result, j.root.nodes));
+                if (t.ask < 0) j.r.reset(new Replies(moves, *j.item.before, j.item.reply, j.item.limit, j.root.result, j.root.nodes));
                 else { --j.out; j.r->more = spare ? 16 : 1; j.r->answer(t.ask, t.result, t.nodes); }
                 for (auto& a : j.r->asks) {
                     Batch b; b.grouped = b.flush = false; b.job = &j;
@@ -554,7 +575,7 @@ int main(int argc, char** argv) {
         std::vector<Fig> nf; std::vector<u32> fa, ga; std::vector<Group> ng;
         {
             std::unique_lock<std::mutex> l(rd.m);
-            if (live.empty() && !flushing && own.empty() && told.empty()) rd.cv.wait(l, [&] { return !rd.q.empty() || rd.end; });
+            if (live.empty() && !flushing && own.empty() && told.empty()) { l.unlock(); flush(); l.lock(); rd.cv.wait(l, [&] { return !rd.q.empty() || rd.end; }); }
             auto open = [&]() -> std::deque<Batch>* {   // where the next group comes from
                 if (!own.empty()) return &own;
                 if (flushing || rd.q.empty() || (rd.q.front().items.size() == 1 && rd.q.front().items[0].yozume && jobs >= room)) return nullptr;
@@ -565,6 +586,7 @@ int main(int argc, char** argv) {
                 Batch& b = from->front();
                 if (b.flush) { flushing = true; from->pop_front(); break; }
                 const u32 n = (u32)b.items.size();
+                if (n > Load) { fprintf(stderr, "too many questions in one group\n"); _Exit(5); }
                 Group g;
                 if ((!nf.empty() && nf.size() + n > Load) || !pieces.take(n, g.first)) break; 
                 g.count = n; g.round = b.grouped || b.policy ? 0 : (u32)w.rounds - 1; g.policy = b.policy; g.table = -1; g.fresh = 0;
@@ -582,9 +604,10 @@ int main(int argc, char** argv) {
                     fprintf(stderr, "lengths of %zu figures at a time, %.0f MB\n", room, room * one / 1e6);
                 }
                 group[ga.back()] = std::move(v); live.push_back(ga.back());
+                if (from == &rd.q) rd.lines -= n;
                 from->pop_front();
             }
-            spare = rd.end && rd.q.empty() && own.size() + live.size() < (size_t)slots;
+            spare = (flushing || (rd.end && rd.q.empty())) && own.size() + live.size() < (size_t)slots;
             end = rd.end && rd.q.empty() && !jobs && !seeking;
             rd.cv.notify_all();
         }
@@ -599,7 +622,7 @@ int main(int argc, char** argv) {
         if (live.empty()) {
             if (!told.empty()) { follow(); continue; }
             if (!own.empty()) continue;
-            if (flushing) { fprintf(fo, "\n"); fflush(fo); flushing = false; continue; }
+            if (flushing) { fprintf(fo, "\n"); flush(); flushing = false; continue; }
             if (end) break;
             continue;
         }
@@ -646,7 +669,7 @@ int main(int argc, char** argv) {
             v.items.clear();
         }
         live.resize(kept);
-        fflush(fo);
+        flush();
     }
     th.join();
     const double s = since();
@@ -657,6 +680,8 @@ int main(int argc, char** argv) {
     const char* nm[] = {"checks", "evasions", "flights", "mate1", "children", "select", "back"};
     for (int i = 0; i < 7; ++i) fprintf(stderr, "  %-9s %5.1f %%  %6.0f clocks a node\n", nm[i], 100 * pt[i] / sum, (double)pt[i] / total);
 #endif
-    if (fo != stdout) fclose(fo);
+    if (fo != stdout ? fclose(fo) != 0 : fflush(fo) != 0) { fprintf(stderr, "cannot write the answers\n"); return 6; }
+    if (rd.failed) { fprintf(stderr, "cannot read all questions\n"); return 6; }
+    if (answered != rd.taken) { fprintf(stderr, "%llu lines but %llu answers\n", rd.taken, answered); return 5; }
     return 0;
 }

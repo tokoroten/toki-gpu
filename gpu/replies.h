@@ -48,13 +48,14 @@ struct Replies {
 
     // result, used: of that question.
     Replies(Yozume::Moves& m, const Bd& root, u32 old, u32 limit, int result, u32 used) : M(m), root(root), old(old), steps(budgets(limit)) {
-        took(result, enough(limit, used), used);
+        took(result, result == RMate || result == RNoMate ? enough(limit, used) : limit, used);
     }
     std::vector<Ask> asks;  // to be answered; the caller takes them away
     std::vector<Seen> seen;
     std::vector<Move> list;
     char state = 0;         // the answer, 0 while it is not known
-    u32 limit = 0;          // nodes allowed for the question that settled it
+    u32 limit = 0;          // k, n: nodes allowed for the proof of that reply. l: the most any proof took. o: the last number
+    bool redo = false;      // a question that counts ended for another reason than its nodes: more of them would not help
     const char* next() const { return state == 'n' ? list[best].usi : ""; }
     bool contradiction = false;
 
@@ -75,12 +76,12 @@ struct Replies {
 private:
     enum { Whole, Round };
     Yozume::Moves& M; Bd root; u32 old; std::vector<u32> steps;
-    int phase = Round, best = -1, round = 0; size_t level = 0, at = 0, looked = 0; bool oldMates = false, first = true;
+    int phase = Round, best = -1, round = 0; u32 proof = 0; size_t level = 0, at = 0, looked = 0; bool oldMates = false, first = true;
     std::vector<int> turn;  // what this round asks, in the order: asked up to at, looked at up to looked
     std::vector<std::pair<int, u32>> got;
 
     bool saw(const Seen& x) {
-        seen.push_back(x); used += x.used;
+        seen.push_back(x); used += x.used; redo |= x.result == RDepth || x.result == RArena;
         if (x.result == RContra) { contradiction = true; state = 'o'; }
         return contradiction;
     }
@@ -129,7 +130,7 @@ private:
             else if (a.first == RNoMate) win = i;
             else c.open = steps[level];
         }
-        if (win >= 0) { best = win; limit = steps[level]; }
+        if (win >= 0) { best = win; proof = steps[level]; }
         // The next round. Before it one question for all the replies together.
         if (!first) ++level;
         else if (steps.size() > 1) level = 1;
@@ -141,7 +142,7 @@ private:
         begin();
     }
     void finish() {
-        if (best >= 0) { state = list[best].move == old ? 'k' : 'n'; return; }
+        if (best >= 0) { state = list[best].move == old ? 'k' : 'n'; limit = proof; return; }
         for (const Move& c : list) if (!c.mates) { state = 'o'; limit = steps.back(); return; }
         state = 'l';
     }
