@@ -9,7 +9,7 @@
 - CMake: 上流の手順のまま `toki-batch` もできる（`src/tsume/batch.cmake`）。
 - CMake が無い Windows: `bash src/tsume/build-win.sh NAME`（llvm-mingw）。`-UNDEBUG` を足すと、上流の assert が全部有効になる。
 
-上流のファイルの差分は、`solver.hpp`・`solve.cpp`・`usi.cpp`（`PAWN_ROUTE_MODE` と friend）、`CMakeLists.txt`、それと `board.hpp`・`board.cpp`・`engine.hpp`・`analysis.cpp` の `switches`（規約の旗）。`idle.hpp`・`idle.cpp`（関与しない駒）は新しいファイルで、エンジンだけに依り、旗や JSON の窓口には依らない。
+上流のファイルの差分は、`solver.hpp`・`solve.cpp`・`usi.cpp`（`PAWN_ROUTE_MODE` と friend）、`CMakeLists.txt`、それと `board.hpp`・`board.cpp`・`engine.hpp`・`analysis.cpp` の `switches`（規約の旗）。`idle.hpp`・`idle.cpp`（関与しない駒）は新しいファイルで、エンジンだけに依り、旗や JSON の窓口には依らない。ほかに `proof.cpp`: 証明手順の記録の上限を、表の大きさによらず同じにした（上流では 512 MiB を超える表で 4 分の 1 になる。Toki#7）。
 `pawn_route.hpp`・`pawn_route.cpp`（打歩詰の打開）と `check_depth.hpp`・`check_depth.cpp`（王手が続く回数）も同じ。USI のエンジン `toki` には、打開を知らせる `PAWN_ROUTE_MODE`（既定 false）を足した（例: `info string 打歩詰の打開　1手目 ▲３一飛成 なら3手目 ▲１三歩打 が打歩詰`）。
 旗が全部切れているとき（`rulef` が `none`・`toki`）の答えとノード数は、旗を入れる前と同じ。
 
